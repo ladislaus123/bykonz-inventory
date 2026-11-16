@@ -79,6 +79,25 @@ describe('Worker', { concurrency: 1 }, () => {
     assert.equal((await h.repo.getConversationState(user.id)).state, 'awaiting_decision');
   });
 
+  test('extract_card feeds the photo caption to the agent as text', async () => {
+    const h = harness();
+    const agent = new FakeAgent();
+    const { user, entity } = await seed(h);
+    const media = await store(h, entity.id, 'cards/front.jpg');
+    const job = await h.repo.enqueueJob({
+      userId: user.id,
+      job: 'extract_card',
+      entityId: entity.id,
+      entityMediaId: media.id,
+      payload: { chatId: CHAT, channel: 'whatsapp', mediaIds: [media.id], text: 'Gucci Brasil, bolsas para mulheres' },
+    });
+    const worker = new Worker(h.repo, agent as unknown as EnrichmentAgent, h.flow, h.storage, h.embeddings as unknown as EmbeddingClient);
+    await tick(worker);
+    assert.equal(agent.runs[0]?.text, 'Gucci Brasil, bolsas para mulheres');
+    assert.equal(agent.runs[0]?.imageUrls.length, 1);
+    assert.equal((await h.repo.getJobById(job.id))?.status, 'done');
+  });
+
   test('routes the proposal back to Telegram when that is the originating channel', async () => {
     const h = harness({ channels: ['whatsapp', 'telegram'] });
     const agent = new FakeAgent();

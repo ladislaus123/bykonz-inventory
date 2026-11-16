@@ -26,6 +26,13 @@ export const ptBR = {
     'Quando terminar, toque em *Processar agora*.\n\n' +
     BACK,
 
+  /** Shown after the first photo when it does NOT look like a business card. */
+  photoFrontReceived:
+    'Recebi a foto! Se quiser, envie *mais fotos* ou escreva uma *descrição* do negócio ' +
+    '(nome, segmento, cidade…) — quanto mais contexto, melhor o cadastro.\n\n' +
+    'Quando terminar, toque em *Processar agora*.\n\n' +
+    BACK,
+
   /** Button to finish the capture and run the agent. */
   cardProcessNow: 'Processar agora',
 

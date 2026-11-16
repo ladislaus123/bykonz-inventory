@@ -131,8 +131,9 @@ export class WhatsAppFlow {
           return;
 
         case 'card_await':
-          // User explicitly chose "Adicionar cartão": the next photo IS a card.
-          if (hasDownloadableMedia) await this.onCardPhoto(msg, user.id, transport);
+          // User explicitly chose "Adicionar cartão": the next photo IS a card,
+          // so skip the card-vs-photo check and keep the card wording.
+          if (hasDownloadableMedia) await this.onCardPhoto(msg, user.id, transport, { explicitCard: true });
           else await transport.sendText(msg.chatId, ptBR.cardAwaitPrompt);
           return;
 
@@ -413,10 +414,12 @@ export class WhatsAppFlow {
     // enrichment reads them together with the typed description so a card dropped
     // under "Adicionar" is actually OCR'd, not just stored as an image.
     const mediaIds = Array.isArray(context.mediaIds) ? (context.mediaIds as string[]) : [];
+    const captions = Array.isArray(context.captions) ? (context.captions as string[]) : [];
     const finishing = isAddFinish(text);
-    const description = finishing ? '' : text.trim();
+    // Combine photo captions collected earlier with any description typed now.
+    const description = [...captions, finishing ? '' : text.trim()].filter(Boolean).join('\n').trim();
 
-    // Nothing to enrich: no description typed and no photos waiting.
+    // Nothing to enrich: no description/caption and no photos waiting.
     if (!description && mediaIds.length === 0) {
       await transport.sendText(chatId, ptBR.addNeedDescription);
       return;
@@ -474,10 +477,14 @@ export class WhatsAppFlow {
     log('flow', `adicionar: embed_media job enqueued for media ${media.id}`);
 
     // Remember every collected photo so the final enrichment reads them all
-    // (card OCR + any typed context) in a single proposal.
+    // (card OCR + any typed context) in a single proposal. A caption on the photo
+    // is kept too — it's often where the business description actually is.
     const mediaIds = Array.isArray(context.mediaIds) ? (context.mediaIds as string[]) : [];
     mediaIds.push(media.id);
-    await this.repo.setConversationState(userId, 'add_collecting', { ...context, mediaIds });
+    const captions = Array.isArray(context.captions) ? (context.captions as string[]) : [];
+    const caption = (msg.text ?? '').trim();
+    if (caption) captions.push(caption);
+    await this.repo.setConversationState(userId, 'add_collecting', { ...context, mediaIds, captions });
 
     await transport.sendButtons(msg.chatId, ptBR.addMediaReceived, [
       { id: 'add_done', title: ptBR.cardProcessNow },
@@ -935,7 +942,12 @@ export class WhatsAppFlow {
    * user in `card_collecting` so they can OPTIONALLY add the back (or more
    * photos) before the agent runs. A button lets them process immediately.
    */
-  private async onCardPhoto(msg: IncomingMessage, userId: string, transport: MessageTransport): Promise<void> {
+  private async onCardPhoto(
+    msg: IncomingMessage,
+    userId: string,
+    transport: MessageTransport,
+    opts: { explicitCard?: boolean } = {},
+  ): Promise<void> {
     log('flow', `onCardPhoto start msg=${msg.id} mediaUrl=${msg.media?.url ?? '(none)'}`);
     await transport.sendTyping?.(msg.chatId, true);
 
@@ -948,18 +960,74 @@ export class WhatsAppFlow {
     });
 
     const mediaId = await this.storeCardMedia(msg, userId, entity.id, transport);
+    // A photo can arrive WITH a caption ("Nova empresa: Gucci Brasil que faz
+    // bolsas..."). Keep it: the image alone may carry no readable business text,
+    // but the caption often does — both feed the extraction together.
+    const caption = (msg.text ?? '').trim();
+
+    // Is this actually a business card, or just a photo (product, person, place)?
+    // When the user explicitly chose "Adicionar cartão" we trust that; otherwise
+    // we take a quick look so the acknowledgement copy isn't card-specific for a
+    // plain photo. Falls back to "card" (the historical wording) on any failure.
+    const isCard = opts.explicitCard ? true : await this.looksLikeCard(mediaId);
+
     await this.repo.setConversationState(userId, 'card_collecting', {
       entityId: entity.id,
       chatId: msg.chatId,
       channel: transport.channel,
       mediaIds: [mediaId],
+      captions: caption ? [caption] : [],
+      kind: isCard ? 'card' : 'photo',
     });
-    log('flow', `card_collecting: entity ${entity.id} started with media ${mediaId}`);
+    log('flow', `card_collecting: entity ${entity.id} started with media ${mediaId} kind=${isCard ? 'card' : 'photo'}${caption ? ' (+caption)' : ''}`);
 
     await transport.sendTyping?.(msg.chatId, false);
-    await transport.sendButtons(msg.chatId, ptBR.cardFrontReceived, [
+    await transport.sendButtons(msg.chatId, isCard ? ptBR.cardFrontReceived : ptBR.photoFrontReceived, [
       { id: 'card_done', title: ptBR.cardProcessNow },
     ]);
+  }
+
+  /**
+   * Quick vision check: does the stored image look like a business card / flyer
+   * with printed contact info, or just a photo? Uses the agent's vision model
+   * (wired in as `rerankModel`). Best-effort — any error defaults to `true` so
+   * the capture copy stays as it historically was.
+   */
+  private async looksLikeCard(mediaId: string): Promise<boolean> {
+    try {
+      const media = await this.repo.getMediaById(mediaId);
+      if (!media) return true;
+      const url = await this.storage.getSignedUrl(media.storageUrl, 600);
+      const res = await this.chat.complete({
+        model: this.rerankModel,
+        temperature: 0,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Você vê UMA imagem enviada a um app que cataloga negócios. Responda se ela é um ' +
+              'CARTÃO DE VISITA, folheto ou panfleto com informações de contato impressas, OU ' +
+              'apenas outra foto (produto, pessoa, local, logo solto, etc.). ' +
+              'Responda APENAS com JSON: {"card": true} se for cartão/folheto, ou {"card": false}.',
+          },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Isto é um cartão de visita/folheto?' },
+              { type: 'image_url', image_url: { url } },
+            ],
+          },
+        ],
+      });
+      const raw = typeof res.content === 'string' ? res.content : '';
+      const m = raw.match(/\{[\s\S]*\}/);
+      if (!m) return true;
+      const parsed = JSON.parse(m[0]) as { card?: unknown };
+      return parsed.card !== false; // only an explicit false flips to "photo"
+    } catch (err) {
+      logErr('flow', 'card-vs-photo classification failed, assuming card', err);
+      return true;
+    }
   }
 
   /** An extra photo of the same card (back/angle) while in `card_collecting`. */
@@ -978,7 +1046,11 @@ export class WhatsAppFlow {
     const mediaId = await this.storeCardMedia(msg, userId, entityId, transport);
     const mediaIds = Array.isArray(context.mediaIds) ? (context.mediaIds as string[]) : [];
     mediaIds.push(mediaId);
-    await this.repo.setConversationState(userId, 'card_collecting', { ...context, mediaIds });
+    // Carry any caption on this follow-up photo too.
+    const captions = Array.isArray(context.captions) ? (context.captions as string[]) : [];
+    const caption = (msg.text ?? '').trim();
+    if (caption) captions.push(caption);
+    await this.repo.setConversationState(userId, 'card_collecting', { ...context, mediaIds, captions });
     log('flow', `card_collecting: entity ${entityId} now has ${mediaIds.length} photo(s)`);
     // Keep the "Processar agora" action on the follow-up too, like the first photo.
     await transport.sendButtons(msg.chatId, ptBR.cardMoreReceived, [
@@ -1027,14 +1099,21 @@ export class WhatsAppFlow {
     await transport.sendText(chatId, ptBR.cardProcessing);
     await transport.sendTyping?.(chatId, true);
 
+    // Any caption(s) the user typed with the photo(s) ride along so the agent
+    // reads them together with the image text.
+    const captions = Array.isArray(context.captions) ? (context.captions as string[]) : [];
+    const text = captions.join('\n').trim();
     const job = await this.repo.enqueueJob({
       userId,
       job: 'extract_card',
       entityId,
       entityMediaId: mediaIds[0], // primary; the rest ride in payload.mediaIds
-      payload: { chatId, channel: transport.channel, mediaIds },
+      payload: { chatId, channel: transport.channel, mediaIds, text },
     });
-    log('flow', `card: extract_card job ${job.id} enqueued for entity ${entityId} (${mediaIds.length} photo(s))`);
+    log(
+      'flow',
+      `card: extract_card job ${job.id} enqueued for entity ${entityId} (${mediaIds.length} photo(s)${text ? ' +caption' : ''})`,
+    );
     await transport.sendTyping?.(chatId, false);
   }
 

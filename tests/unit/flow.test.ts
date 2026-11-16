@@ -120,6 +120,47 @@ describe('WhatsAppFlow business card', { concurrency: 1 }, () => {
     assert.equal(jobs[0]?.entityMediaId, mediaIds[0]);
   });
 
+  test('a caption on the photo is kept and processed together with it', async () => {
+    const h = harness();
+    await h.flow.handle(imageMsg({ text: 'Nova empresa: Gucci Brasil que faz bolsas para mulheres' }));
+    const id = await userId(h);
+    const st = await h.repo.getConversationState(id);
+    assert.deepEqual(st.context.captions, ['Nova empresa: Gucci Brasil que faz bolsas para mulheres']);
+
+    await h.flow.handle(textMsg('Processar agora'));
+    const jobs = await h.repo.listJobsByUser(id);
+    const extract = jobs.find((j) => j.job === 'extract_card');
+    assert.equal(extract?.payload.text, 'Nova empresa: Gucci Brasil que faz bolsas para mulheres');
+  });
+
+  test('a photo that is not a card gets photo-specific copy', async () => {
+    const h = harness();
+    h.chat.queue.push(assistant('{"card": false}'));
+    await h.flow.handle(imageMsg({ text: 'Nova empresa: Gucci Brasil' }));
+    const buttons = h.transport.sentButtons.at(-1);
+    assert.equal(buttons?.body, ptBR.photoFrontReceived);
+    assert.equal(buttons?.buttons[0]?.id, 'card_done');
+    assert.equal((await h.repo.getConversationState(await userId(h))).context.kind, 'photo');
+  });
+
+  test('a photo that looks like a business card keeps the card copy', async () => {
+    const h = harness();
+    h.chat.queue.push(assistant('{"card": true}'));
+    await h.flow.handle(imageMsg());
+    assert.equal(h.transport.sentButtons.at(-1)?.body, ptBR.cardFrontReceived);
+    assert.equal((await h.repo.getConversationState(await userId(h))).context.kind, 'card');
+  });
+
+  test('choosing "Adicionar cartão" trusts the user and skips the card check', async () => {
+    const h = harness();
+    await h.flow.handle(textMsg('oi'));
+    await h.flow.handle(textMsg('4'));
+    await h.flow.handle(imageMsg());
+    // No vision classification call was made; card wording is used directly.
+    assert.equal(h.chat.calls.length, 0);
+    assert.equal(h.transport.sentButtons.at(-1)?.body, ptBR.cardFrontReceived);
+  });
+
   test('a greeting during capture processes the card instead of dropping it', async () => {
     const h = harness();
     await h.flow.handle(imageMsg());

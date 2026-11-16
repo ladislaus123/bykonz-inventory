@@ -136,9 +136,20 @@ export class Worker {
       imageUrls.push(await this.storage.getSignedUrl(media.storageUrl, 600));
     }
     if (imageUrls.length === 0) throw new Error('extract_card job: none of its media could be resolved');
-    log('worker', `job ${job.id}: ${imageUrls.length} signed image URL(s) ready, running agent…`);
 
-    const result = await this.agent.run({ entityId: job.entityId, imageUrls });
+    // A caption typed with the photo(s) ("Nova empresa: Gucci Brasil…") is often
+    // the only readable business text when the image itself isn't a card.
+    const caption = String(job.payload.text ?? '').trim();
+    log(
+      'worker',
+      `job ${job.id}: ${imageUrls.length} signed image URL(s) ready${caption ? ' +caption' : ''}, running agent…`,
+    );
+
+    const result = await this.agent.run({
+      entityId: job.entityId,
+      imageUrls,
+      text: caption ? caption : undefined,
+    });
     log('worker', `job ${job.id}: agent finished name="${result.name}"`);
 
     await this.sendProposal(job, result);
