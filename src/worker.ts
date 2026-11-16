@@ -89,8 +89,27 @@ export class Worker {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      await this.repo.markJobFailed(job.id, msg, { retry: true });
-      logErr('worker', `job ${job.id} failed (will retry): ${msg}`, err);
+      const failed = await this.repo.markJobFailed(job.id, msg, { retry: true });
+      if (failed.status === 'failed') {
+        // Retries are exhausted: this job will never run again. Don't leave the
+        // user hanging — tell them it didn't work so they can try again.
+        logErr('worker', `job ${job.id} failed permanently after ${failed.attempts} attempt(s): ${msg}`, err);
+        await this.notifyFailure(failed);
+      } else {
+        logErr('worker', `job ${job.id} failed (will retry): ${msg}`, err);
+      }
+    }
+  }
+
+  /** Tell the user a job gave up, on the channel it came in on. Best-effort. */
+  private async notifyFailure(job: Job): Promise<void> {
+    const chatId = String(job.payload.chatId ?? '');
+    if (!chatId) return; // background job with nobody waiting
+    const channel: Channel = job.payload.channel === 'telegram' ? 'telegram' : 'whatsapp';
+    try {
+      await this.flow.announceProcessingFailed(chatId, channel, job.job);
+    } catch (err) {
+      logErr('worker', `job ${job.id}: could not notify user of failure`, err);
     }
   }
 
@@ -127,14 +146,40 @@ export class Worker {
     log('worker', `job ${job.id} done: ${result.name}`);
   }
 
-  /** Adicionar: free-text description -> text agent -> proposal. */
+  /**
+   * Adicionar: free-text description and/or collected photo(s) -> agent -> proposal.
+   * The user may have typed a description, sent card/business photos, or both; the
+   * agent reads whatever is present (OCR'ing the images and merging the text) into
+   * one cadastro.
+   */
   private async runTextEnrichment(job: Job): Promise<void> {
     if (!job.entityId) throw new Error('enrich_text job missing entityId');
     const text = String(job.payload.text ?? '');
-    if (!text.trim()) throw new Error('enrich_text job missing payload.text');
 
-    const result = await this.agent.run({ entityId: job.entityId, text });
-    log('worker', `job ${job.id}: text agent finished name="${result.name}"`);
+    // Photos collected during the Adicionar capture, if any. Sign each so the
+    // vision model can read the printed details.
+    const mediaIds = Array.isArray(job.payload.mediaIds)
+      ? (job.payload.mediaIds as string[]).filter((id) => typeof id === 'string')
+      : [];
+    const imageUrls: string[] = [];
+    for (const id of mediaIds) {
+      const media = await this.repo.getMediaById(id);
+      if (media) imageUrls.push(await this.storage.getSignedUrl(media.storageUrl, 600));
+    }
+
+    if (!text.trim() && imageUrls.length === 0) {
+      throw new Error('enrich_text job has neither payload.text nor resolvable media');
+    }
+
+    const result = await this.agent.run({
+      entityId: job.entityId,
+      text: text.trim() ? text : undefined,
+      imageUrls: imageUrls.length ? imageUrls : undefined,
+    });
+    log(
+      'worker',
+      `job ${job.id}: enrich agent finished name="${result.name}" (text=${text.trim() ? 'yes' : 'no'}, images=${imageUrls.length})`,
+    );
 
     await this.sendProposal(job, result);
     await this.repo.markJobDone(job.id, { name: result.name });

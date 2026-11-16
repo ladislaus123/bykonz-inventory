@@ -141,8 +141,25 @@ export class EnrichmentAgent {
     text?: string;
   }): Promise<AgentResult> {
     const images = [...(input.imageUrls ?? []), ...(input.imageUrl ? [input.imageUrl] : [])];
+    const userText = input.text?.trim() ?? '';
     const userContent: ContentPart[] = [];
-    if (images.length) {
+    if (images.length && userText) {
+      // Both: a card/photo AND a typed description of the same business. Read the
+      // image(s) for printed details (name, phone, site) and the text for context
+      // the user added, and consolidate everything into one cadastro.
+      userContent.push({
+        type: 'text',
+        text:
+          `Cadastre UM negócio combinando a descrição do usuário com ${images.length} ` +
+          `imagem(ns) do mesmo negócio (cartão de visita, folheto ou foto). Extraia os dados ` +
+          'impressos nas imagens E as informações do texto, normalize tudo e siga o fluxo com as ' +
+          'ferramentas.\n\n' +
+          `Descrição do usuário:\n"""\n${userText}\n"""`,
+      });
+      for (const url of images) {
+        userContent.push({ type: 'image_url', image_url: { url } });
+      }
+    } else if (images.length) {
       userContent.push({
         type: 'text',
         text:
@@ -154,13 +171,13 @@ export class EnrichmentAgent {
       for (const url of images) {
         userContent.push({ type: 'image_url', image_url: { url } });
       }
-    } else if (input.text?.trim()) {
+    } else if (userText) {
       userContent.push({
         type: 'text',
         text:
           'Cadastre o negócio a partir da descrição a seguir, enviada pelo usuário. ' +
           'Extraia e normalize os dados e siga o fluxo com as ferramentas.\n\n' +
-          `Descrição do usuário:\n"""\n${input.text.trim()}\n"""`,
+          `Descrição do usuário:\n"""\n${userText}\n"""`,
       });
     } else {
       throw new Error('EnrichmentAgent.run requires either imageUrl or text');

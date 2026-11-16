@@ -151,7 +151,8 @@ export const ptBR = {
     'Anotado! Estou organizando e enriquecendo essas informações. Isso leva alguns segundos…',
 
   addMediaReceived:
-    'Imagem recebida e anexada ao cadastro. Pode enviar mais fotos ou a descrição do negócio.\n\n' +
+    'Imagem recebida e anexada ao cadastro. Envie mais fotos, escreva a *descrição* do negócio, ' +
+    'ou toque em *Processar agora* para eu analisar o que já recebi.\n\n' +
     BACK,
 
   consultPrompt:
@@ -263,6 +264,25 @@ export const ptBR = {
     count === 1
       ? `Pronto! Adicionei 1 pessoa de contato ao negócio *${name}*.`
       : `Pronto! Adicionei ${count} pessoas de contato ao negócio *${name}*.`,
+
+  /** Shown when a background job (card/text extraction, contact) gives up for good. */
+  processingFailed: (kind: 'card' | 'contact' | 'generic') => {
+    if (kind === 'contact') {
+      return (
+        'Não consegui adicionar a pessoa de contato agora — tive um problema ao processar. ' +
+        'Tente enviar novamente em instantes.\n\n' +
+        BACK
+      );
+    }
+    if (kind === 'card') {
+      return (
+        'Não consegui processar o cartão/negócio agora — tive um problema ao analisar as ' +
+        'informações. Envie a foto (ou a descrição) novamente em instantes.\n\n' +
+        BACK
+      );
+    }
+    return 'Não consegui concluir o processamento agora. Tente novamente em instantes.\n\n' + BACK;
+  },
 
   /* ---- voz (Deepgram) ---- */
 

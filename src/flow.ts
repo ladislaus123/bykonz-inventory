@@ -14,10 +14,16 @@
  *   idle              "oi" / menu       -> show menu, state=menu
  *   menu              "1" / adicionar   -> create draft, state=add_collecting
  *   menu              "2" / consultar   -> state=consult_await
- *   add_collecting    text              -> enrich_text job -> proposal
- *   add_collecting    image             -> upload + embed_media job (stays here)
+ *   add_collecting    image             -> upload + embed_media, remember mediaId (stays here)
+ *   add_collecting    text/"Processar"  -> enrich_text job over text + collected photos -> proposal
  *   consult_await     text              -> embedding search, send results, state=idle
  *   awaiting_decision "1"/"2"           -> confirm / reject the proposed entity
+ *
+ * On top of that exact routing sits an intent-classifier FALLBACK: when a state
+ * can't parse a free-text message (a stray query at the menu, a sentence in
+ * idle), `tryRouteByIntent` asks one cheap LLM call what the user wants and jumps
+ * into the matching flow instead of answering "não entendi". The state machine
+ * still owns every step; the classifier only decides where to re-enter it.
  *
  * Heavy lifting (OCR / web enrichment / embedding) runs out of band in the
  * worker that drains the `jobs` table; this class only enqueues and messages.
@@ -31,7 +37,7 @@ import { ptBR } from './messages.pt-BR.js';
 import type { EmbeddingClient } from './embeddings/EmbeddingClient.js';
 import type { Repository } from './repository/Repository.js';
 import type { Storage } from './storage/Storage.js';
-import type { Collection, Entity, EntityMatch } from './types/domain.js';
+import type { Collection, ConversationState, Entity, EntityMatch, JobType } from './types/domain.js';
 import type { Channel, IncomingMessage, MessageTransport } from './transport/MessageTransport.js';
 import type { TransportRouter } from './transport/TransportRouter.js';
 import type { VoiceTranscriber } from './voice/DeepgramClient.js';
@@ -78,7 +84,7 @@ export class WhatsAppFlow {
         msg = { ...msg, type: 'text', text: transcript, media: undefined };
       }
 
-      const text = (msg.text ?? '').trim();
+      let text = (msg.text ?? '').trim();
       const hasDownloadableMedia = Boolean(msg.media?.url || msg.media?.base64);
       const mediaSignalled =
         msg.type === 'image' ||
@@ -95,20 +101,33 @@ export class WhatsAppFlow {
         return;
       }
 
-      // Global escape hatch: a greeting — or "0" from anywhere — opens the menu.
-      if (!hasDownloadableMedia && msg.type === 'text' && (text === '0' || isGreeting(text))) {
-        log('flow', `${text === '0' ? '"0"' : 'greeting'} -> menu`);
-        await this.showMenu(user.id, msg.chatId, transport);
-        return;
-      }
-
       const state = await this.repo.getConversationState(user.id);
       log('flow', `state=${state.state} hasMedia=${hasDownloadableMedia}`);
+
+      // Global escape hatch: "0" from anywhere, or a message that is ONLY a
+      // greeting, opens the menu. A greeting that carries a real request
+      // ("Bom dia, quero buscar lojas náuticas") is NOT swallowed — we strip the
+      // greeting and let the request flow on to the state machine / classifier.
+      if (!hasDownloadableMedia && msg.type === 'text') {
+        const greet = parseGreeting(text);
+        if (text === '0' || greet.showMenu) {
+          // Don't abandon an in-progress card capture: process it first so the
+          // photos the user already sent aren't silently dropped.
+          if (await this.flushCardCaptureIfPending(user.id, msg.chatId, state, transport)) return;
+          log('flow', `${text === '0' ? '"0"' : 'greeting'} -> menu`);
+          await this.showMenu(user.id, msg.chatId, transport);
+          return;
+        }
+        if (greet.rest !== text) {
+          log('flow', `greeting prefix stripped -> "${greet.rest}"`);
+          text = greet.rest;
+        }
+      }
 
       switch (state.state) {
         case 'menu':
           if (hasDownloadableMedia) await this.onCardPhoto(msg, user.id, transport);
-          else await this.onMenuChoice(user.id, msg.chatId, text, transport);
+          else await this.onMenuChoice(user.id, msg.chatId, text, state, transport);
           return;
 
         case 'card_await':
@@ -174,7 +193,7 @@ export class WhatsAppFlow {
           } else if (hasDownloadableMedia) {
             // New card while a proposal was pending: start a fresh capture.
             await this.onCardPhoto(msg, user.id, transport);
-          } else {
+          } else if (!(await this.tryRouteByIntent(user.id, msg.chatId, text, state, transport))) {
             await transport.sendText(msg.chatId, ptBR.notUnderstood);
           }
           return;
@@ -184,7 +203,7 @@ export class WhatsAppFlow {
         default:
           if (hasDownloadableMedia) {
             await this.onCardPhoto(msg, user.id, transport);
-          } else {
+          } else if (!(await this.tryRouteByIntent(user.id, msg.chatId, text, state, transport))) {
             await transport.sendText(msg.chatId, ptBR.idleHint);
           }
           return;
@@ -254,6 +273,7 @@ export class WhatsAppFlow {
     userId: string,
     chatId: string,
     text: string,
+    state: ConversationState,
     transport: MessageTransport,
   ): Promise<void> {
     const choice = parseMenuChoice(text);
@@ -272,8 +292,90 @@ export class WhatsAppFlow {
     } else if (choice === 'contact') {
       await this.repo.setConversationState(userId, 'contact_find', {});
       await transport.sendText(chatId, ptBR.contactFindPrompt);
-    } else {
+    } else if (!(await this.tryRouteByIntent(userId, chatId, text, state, transport))) {
+      // A digit/keyword didn't match; the classifier didn't recognise an intent
+      // either — only then fall back to re-explaining the menu.
       await transport.sendText(chatId, ptBR.menuNotUnderstood);
+    }
+  }
+
+  /* ===================== intent routing (fallback over the state machine) =====================
+   *
+   * The state machine still owns every step; this only rescues free-text messages
+   * that the CURRENT state couldn't parse (a menu digit, a decision, a prompt
+   * reply). Instead of answering "não entendi", we ask the classifier what the
+   * user wants and jump straight into the matching flow's entry point. Runs only
+   * on the not-understood path, so deterministic digits/buttons never pay for it.
+   */
+
+  /** Classify a stray free-text message and route it into the matching flow.
+   *  Returns true when it handled the message, false when nothing matched (the
+   *  caller then sends its usual "não entendi" fallback). */
+  private async tryRouteByIntent(
+    userId: string,
+    chatId: string,
+    text: string,
+    state: ConversationState,
+    transport: MessageTransport,
+  ): Promise<boolean> {
+    if (!text.trim()) return false;
+    const { intent, query } = await this.classifyIntent(text);
+    log('flow', `intent: "${text}" -> ${intent}${query ? ` query="${query}"` : ''}`);
+    switch (intent) {
+      case 'consult':
+        await this.repo.setConversationState(userId, 'consult_await', {});
+        await this.onConsultQuery(userId, chatId, query || text, transport);
+        return true;
+      case 'add':
+        await this.enterAdicionar(userId, chatId, transport);
+        return true;
+      case 'card':
+        await this.repo.setConversationState(userId, 'card_await', {});
+        await transport.sendText(chatId, ptBR.cardAwaitPrompt);
+        return true;
+      case 'collection': {
+        await this.repo.setConversationState(userId, 'collection_await', {});
+        const active = await this.activeCollection(userId);
+        await transport.sendText(chatId, ptBR.collectionPrompt(active?.name));
+        return true;
+      }
+      case 'contact':
+        await this.repo.setConversationState(userId, 'contact_find', {});
+        await this.onContactFind(userId, chatId, query, transport);
+        return true;
+      case 'accept':
+      case 'reject':
+        // Only meaningful while a proposal is pending; otherwise ignore so a bare
+        // "sim"/"não" elsewhere doesn't confirm a stale entity.
+        if (state.state === 'awaiting_decision') {
+          await this.onDecision(userId, chatId, intent, state.context, transport);
+          return true;
+        }
+        return false;
+      case 'menu':
+        await this.showMenu(userId, chatId, transport);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** One cheap LLM call that maps a free-text message to a flow intent. */
+  private async classifyIntent(text: string): Promise<{ intent: Intent; query: string }> {
+    try {
+      const res = await this.chat.complete({
+        model: this.rerankModel,
+        temperature: 0,
+        messages: [
+          { role: 'system', content: INTENT_SYSTEM },
+          { role: 'user', content: text },
+        ],
+      });
+      const raw = typeof res.content === 'string' ? res.content : '';
+      return parseIntent(raw);
+    } catch (err) {
+      logErr('flow', 'intent classification failed', err);
+      return { intent: 'unknown', query: '' };
     }
   }
 
@@ -306,7 +408,16 @@ export class WhatsAppFlow {
       await this.enterAdicionar(userId, chatId, transport);
       return;
     }
-    if (!text || isFinishWord(text)) {
+
+    // Photos collected so far in this draft (cards/photos of the business). The
+    // enrichment reads them together with the typed description so a card dropped
+    // under "Adicionar" is actually OCR'd, not just stored as an image.
+    const mediaIds = Array.isArray(context.mediaIds) ? (context.mediaIds as string[]) : [];
+    const finishing = isAddFinish(text);
+    const description = finishing ? '' : text.trim();
+
+    // Nothing to enrich: no description typed and no photos waiting.
+    if (!description && mediaIds.length === 0) {
       await transport.sendText(chatId, ptBR.addNeedDescription);
       return;
     }
@@ -317,9 +428,12 @@ export class WhatsAppFlow {
       userId,
       job: 'enrich_text',
       entityId,
-      payload: { chatId, channel: transport.channel, text },
+      payload: { chatId, channel: transport.channel, text: description, mediaIds },
     });
-    log('flow', `adicionar: enrich_text job ${job.id} enqueued for entity ${entityId}`);
+    log(
+      'flow',
+      `adicionar: enrich job ${job.id} enqueued for entity ${entityId} (text=${description ? 'yes' : 'no'}, media=${mediaIds.length})`,
+    );
     await transport.sendTyping?.(chatId, false);
   }
 
@@ -358,7 +472,16 @@ export class WhatsAppFlow {
       payload: { chatId: msg.chatId, channel: transport.channel },
     });
     log('flow', `adicionar: embed_media job enqueued for media ${media.id}`);
-    await transport.sendText(msg.chatId, ptBR.addMediaReceived);
+
+    // Remember every collected photo so the final enrichment reads them all
+    // (card OCR + any typed context) in a single proposal.
+    const mediaIds = Array.isArray(context.mediaIds) ? (context.mediaIds as string[]) : [];
+    mediaIds.push(media.id);
+    await this.repo.setConversationState(userId, 'add_collecting', { ...context, mediaIds });
+
+    await transport.sendButtons(msg.chatId, ptBR.addMediaReceived, [
+      { id: 'add_done', title: ptBR.cardProcessNow },
+    ]);
   }
 
   /* ===================== Consultar ===================== */
@@ -716,6 +839,13 @@ export class WhatsAppFlow {
     await transport.sendText(chatId, ptBR.contactSaved(count, entityName));
   }
 
+  /** Called by the worker when a job gives up after exhausting its retries. */
+  async announceProcessingFailed(chatId: string, channel: Channel, jobType: JobType): Promise<void> {
+    const kind =
+      jobType === 'add_contact' ? 'contact' : jobType === 'extract_card' || jobType === 'enrich_text' ? 'card' : 'generic';
+    await this.transports.get(channel).sendText(chatId, ptBR.processingFailed(kind));
+  }
+
   /* ===================== voice ===================== */
 
   /**
@@ -856,6 +986,26 @@ export class WhatsAppFlow {
     ]);
   }
 
+  /**
+   * If the user is mid card-capture with at least one photo, close and process
+   * it instead of dropping the draft. Lets the global "0"/greeting escape (and any
+   * other exit) flush a pending card rather than abandoning the photos already
+   * sent. Returns true when it handled (processed) the capture.
+   */
+  private async flushCardCaptureIfPending(
+    userId: string,
+    chatId: string,
+    state: ConversationState,
+    transport: MessageTransport,
+  ): Promise<boolean> {
+    if (state.state !== 'card_collecting') return false;
+    const mediaIds = Array.isArray(state.context.mediaIds) ? (state.context.mediaIds as string[]) : [];
+    if (mediaIds.length === 0) return false;
+    log('flow', `card: flushing pending capture (${mediaIds.length} photo(s)) instead of dropping it`);
+    await this.finishCardCapture(userId, chatId, state.context, transport);
+    return true;
+  }
+
   /** Close the capture and enqueue a single extraction over all collected photos. */
   private async finishCardCapture(
     userId: string,
@@ -962,13 +1112,41 @@ function extForMime(mime: string): string {
   }
 }
 
-function isGreeting(text: string): boolean {
-  return /\b(oi|ol[áa]|bom dia|boa tarde|boa noite|come[çc]ar|start|menu)\b/i.test(text.trim());
+/**
+ * Decide what a text message's greeting means. A message that is ONLY a greeting
+ * (optionally with a pleasantry) — or an explicit menu/start request — opens the
+ * menu. A greeting that PREFIXES a real request ("Bom dia, quero buscar lojas")
+ * returns the request in `rest`, so the caller strips the greeting and routes the
+ * request instead of swallowing it into the menu.
+ */
+function parseGreeting(text: string): { showMenu: boolean; rest: string } {
+  const t = text.trim();
+  // Explicit menu/start requests always open the menu.
+  if (/^(menu|start|come[çc]ar|in[íi]cio)[\s!.?]*$/i.test(t)) return { showMenu: true, rest: '' };
+  // One or more leading social greetings (oi, olá, bom dia, …).
+  const m = t.match(/^((oi+|ol[áa]|al[ôo]|e a[íi]|hey|bom dia|boa tarde|boa noite)[\s,!.?]*)+/i);
+  if (!m) return { showMenu: false, rest: t };
+  // Also consume a trailing pleasantry so "Oi, tudo bem?" counts as greeting-only.
+  const rest = t
+    .slice(m[0].length)
+    .replace(/^(tudo bem|tudo bom|como vai|como voc[êe] est[áa]|beleza|blz|td bem)[\s,!.?]*/i, '')
+    .trim();
+  return { showMenu: rest.length === 0, rest };
 }
 
 /** Finish words that shouldn't be mistaken for a business description. */
 function isFinishWord(text: string): boolean {
   return /^(pronto|finalizar|concluir|terminar|fim|ok)$/i.test(text.trim());
+}
+
+/**
+ * True when a message in the Adicionar flow means "process what I've sent now"
+ * — a finish word, the "Processar agora" button text, or its `add_done` id —
+ * rather than a business description to enrich from.
+ */
+function isAddFinish(text: string): boolean {
+  const t = text.trim();
+  return isFinishWord(t) || /^(add_done|card_done|processar( agora)?)$/i.test(t);
 }
 
 function parseMenuChoice(text: string): 'add' | 'card' | 'consult' | 'contact' | 'collection' | null {
@@ -1063,4 +1241,71 @@ function parseDecision(text: string): 'accept' | 'reject' | null {
   if (/^(1|aceitar|aceito|sim|ok|confirmar?)/.test(t)) return 'accept';
   if (/^(2|recusar|recuso|n[ãa]o|cancelar)/.test(t)) return 'reject';
   return null;
+}
+
+/* ===================== intent classification ===================== */
+
+export type Intent =
+  | 'add'
+  | 'consult'
+  | 'contact'
+  | 'card'
+  | 'collection'
+  | 'accept'
+  | 'reject'
+  | 'menu'
+  | 'unknown';
+
+const INTENT_SYSTEM =
+  'Você roteia mensagens de um assistente de WhatsApp que cataloga negócios a partir de ' +
+  'cartões de visita. O usuário mandou uma mensagem que NÃO era uma opção de menu nem uma ' +
+  'resposta esperada. Descubra a INTENÇÃO dela e classifique em UMA destas:\n' +
+  '- "consultar": procurar/buscar negócios que ele já cadastrou (ex.: "shopping marítimo", ' +
+  '"restaurantes em Amsterdam", "quais peguei na feira?"). É a intenção mais comum quando ele ' +
+  'apenas cita um nome, ramo ou lugar.\n' +
+  '- "adicionar": cadastrar um negócio novo descrevendo em texto.\n' +
+  '- "cartao": escanear/enviar a foto de um cartão de visita.\n' +
+  '- "contato": adicionar uma PESSOA de contato a um negócio existente.\n' +
+  '- "colecao": agrupar cartões numa coleção / trocar a coleção ativa.\n' +
+  '- "aceitar" / "recusar": confirmar ou rejeitar algo que foi proposto.\n' +
+  '- "menu": pediu para ver as opções/ajuda.\n' +
+  '- "desconhecido": nada disso ou impossível saber.\n\n' +
+  'Em "query", devolva só o texto de busca limpo quando a intenção for "consultar" (ex.: ' +
+  '"shopping marítimo"); caso contrário use string vazia.\n' +
+  'Responda APENAS com JSON: {"intent":"<uma das opções>","query":"<texto ou vazio>"}.';
+
+/** Parse the intent classifier's JSON reply. Unknown/garbled -> {unknown,''}. */
+function parseIntent(text: string): { intent: Intent; query: string } {
+  const m = text.match(/\{[\s\S]*\}/);
+  if (!m) return { intent: 'unknown', query: '' };
+  let obj: unknown;
+  try {
+    obj = JSON.parse(m[0]);
+  } catch {
+    return { intent: 'unknown', query: '' };
+  }
+  if (typeof obj !== 'object' || obj === null) return { intent: 'unknown', query: '' };
+  const rec = obj as Record<string, unknown>;
+  const raw = String(rec.intent ?? '').trim().toLowerCase();
+  const query = typeof rec.query === 'string' ? rec.query.trim() : '';
+  const map: Record<string, Intent> = {
+    consultar: 'consult',
+    consult: 'consult',
+    adicionar: 'add',
+    add: 'add',
+    cartao: 'card',
+    'cartão': 'card',
+    card: 'card',
+    contato: 'contact',
+    contact: 'contact',
+    colecao: 'collection',
+    'coleção': 'collection',
+    collection: 'collection',
+    aceitar: 'accept',
+    accept: 'accept',
+    recusar: 'reject',
+    reject: 'reject',
+    menu: 'menu',
+  };
+  return { intent: map[raw] ?? 'unknown', query };
 }

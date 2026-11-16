@@ -120,9 +120,32 @@ describe('WhatsAppFlow business card', { concurrency: 1 }, () => {
     assert.equal(jobs[0]?.entityMediaId, mediaIds[0]);
   });
 
-  test('a greeting during capture returns to the menu without enqueueing', async () => {
+  test('a greeting during capture processes the card instead of dropping it', async () => {
     const h = harness();
     await h.flow.handle(imageMsg());
+    await h.flow.handle(textMsg('oi'));
+    const id = await userId(h);
+    // The pending capture is flushed (extracted), not abandoned at the menu.
+    assert.equal((await h.repo.getConversationState(id)).state, 'idle');
+    assert.equal(h.transport.lastText(), ptBR.cardProcessing);
+    const jobs = await h.repo.listJobsByUser(id);
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0]?.job, 'extract_card');
+  });
+
+  test('pressing "0" during capture flushes the card rather than discarding it', async () => {
+    const h = harness();
+    await h.flow.handle(imageMsg());
+    await h.flow.handle(textMsg('0'));
+    const id = await userId(h);
+    assert.equal((await h.repo.getConversationState(id)).state, 'idle');
+    const jobs = await h.repo.listJobsByUser(id);
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0]?.job, 'extract_card');
+  });
+
+  test('a greeting with no capture in progress still opens the menu', async () => {
+    const h = harness();
     await h.flow.handle(textMsg('oi'));
     const id = await userId(h);
     assert.equal((await h.repo.getConversationState(id)).state, 'menu');
@@ -177,7 +200,10 @@ describe('WhatsAppFlow adicionar', { concurrency: 1 }, () => {
     await h.flow.handle(textMsg('Padaria Sol, centro, 119999'));
     assert.equal(h.transport.lastText(), ptBR.addAnalyzing);
     await h.flow.handle(imageMsg());
-    assert.equal(h.transport.lastText(), ptBR.addMediaReceived);
+    // A photo now replies with a "Processar agora" button and remembers the media.
+    const addButtons = h.transport.sentButtons.at(-1);
+    assert.equal(addButtons?.body, ptBR.addMediaReceived);
+    assert.equal(addButtons?.buttons[0]?.id, 'add_done');
     const jobs = await h.repo.listJobsByUser(id);
     assert.deepEqual(jobs.map((j) => j.job), ['enrich_text', 'embed_media']);
     assert.equal(jobs[0]?.payload.text, 'Padaria Sol, centro, 119999');
@@ -186,7 +212,29 @@ describe('WhatsAppFlow adicionar', { concurrency: 1 }, () => {
     assert.equal(jobs[1]?.payload.channel, 'whatsapp');
     const media = await h.repo.listMediaByEntity(entityId);
     assert.match(media[0]?.storageUrl ?? '', /^business\//);
-    assert.equal((await h.repo.getConversationState(id)).state, 'add_collecting');
+    const after = await h.repo.getConversationState(id);
+    assert.equal(after.state, 'add_collecting');
+    // The photo is remembered on the draft so a later finish enriches from it.
+    assert.deepEqual(after.context.mediaIds, [media[0]?.id]);
+  });
+
+  test('a card dropped under Adicionar and "Processar agora" enriches from the photo', async () => {
+    const h = harness();
+    await h.flow.handle(textMsg('oi'));
+    await h.flow.handle(textMsg('1'));
+    const id = await userId(h);
+    const entityId = (await h.repo.getConversationState(id)).context.entityId as string;
+
+    await h.flow.handle(imageMsg());
+    await h.flow.handle(textMsg('Processar agora'));
+
+    assert.equal(h.transport.lastText(), ptBR.addAnalyzing);
+    const jobs = await h.repo.listJobsByUser(id);
+    assert.deepEqual(jobs.map((j) => j.job), ['embed_media', 'enrich_text']);
+    const enrich = jobs.find((j) => j.job === 'enrich_text');
+    assert.equal(enrich?.payload.text, '');
+    const media = await h.repo.listMediaByEntity(entityId);
+    assert.deepEqual(enrich?.payload.mediaIds, [media[0]?.id]);
   });
 
   test('a pdf is stored as a document', async () => {
@@ -647,5 +695,53 @@ describe('WhatsAppFlow decisions, voice, and failures', { concurrency: 1 }, () =
     await h.flow.handle(textMsg('oi', { channel: 'telegram', chatId: '42', from: '42' }));
     assert.equal(h.transports.telegram?.lastText(), ptBR.menu);
     assert.equal(h.transports.whatsapp?.sentText.length, 0);
+  });
+});
+
+describe('WhatsAppFlow intent routing (fallback over the state machine)', { concurrency: 1 }, () => {
+  test('a stray message in idle is classified and routed into Consultar', async () => {
+    const h = harness();
+    h.chat.queue.push(assistant('{"intent":"consultar","query":"shopping marítimo"}'));
+    await h.flow.handle(textMsg('shopping marítimo'));
+    // Classified as a search and run as one (no registered businesses -> no results).
+    assert.equal(h.transport.lastText(), ptBR.consultNoResults);
+    assert.equal(h.chat.calls[0]?.model, 'test-rerank');
+    assert.ok(String(h.chat.calls[0]?.messages[0]?.content).toLowerCase().includes('intenção'));
+    assert.equal((await h.repo.getConversationState(await userId(h))).state, 'idle');
+  });
+
+  test('a greeting that carries a request is not swallowed by the menu', async () => {
+    const h = harness();
+    h.chat.queue.push(assistant('{"intent":"consultar","query":"lojas náuticas"}'));
+    await h.flow.handle(textMsg('Bom dia, quero buscar lojas náuticas'));
+    // Routed to search, not parked at the menu.
+    assert.equal(h.transport.lastText(), ptBR.consultNoResults);
+    assert.notEqual((await h.repo.getConversationState(await userId(h))).state, 'menu');
+    // The classifier saw the request WITHOUT the "Bom dia" greeting.
+    assert.equal(h.chat.calls[0]?.messages[1]?.content, 'quero buscar lojas náuticas');
+  });
+
+  test('an unrecognised message in idle still falls back to the idle hint', async () => {
+    const h = harness();
+    h.chat.queue.push(assistant('{"intent":"desconhecido","query":""}'));
+    await h.flow.handle(textMsg('asdf qwer'));
+    assert.equal(h.transport.lastText(), ptBR.idleHint);
+  });
+
+  test('a free-text intent in the menu routes without re-showing the menu', async () => {
+    const h = harness();
+    await h.flow.handle(textMsg('menu'));
+    h.chat.queue.push(assistant('{"intent":"adicionar","query":""}'));
+    await h.flow.handle(textMsg('quero cadastrar uma empresa nova'));
+    assert.equal((await h.repo.getConversationState(await userId(h))).state, 'add_collecting');
+    assert.equal(h.transport.lastText(), ptBR.addPrompt);
+  });
+
+  test('a classifier hiccup in the menu falls back to menuNotUnderstood', async () => {
+    const h = harness();
+    await h.flow.handle(textMsg('menu'));
+    // Empty chat queue -> complete() throws -> classifier returns unknown.
+    await h.flow.handle(textMsg('???'));
+    assert.equal(h.transport.lastText(), ptBR.menuNotUnderstood);
   });
 });

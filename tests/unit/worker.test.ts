@@ -138,6 +138,31 @@ describe('Worker', { concurrency: 1 }, () => {
     assert.deepEqual(await h.repo.listPendingJobs(), []);
   });
 
+  test('a card job that exhausts its retries tells the user it failed', async () => {
+    const h = harness();
+    const agent = new FakeAgent();
+    agent.fail = new Error('model down');
+    const { user, entity } = await seed(h);
+    const media = await store(h, entity.id, 'cards/front.jpg');
+    const job = await h.repo.enqueueJob({
+      userId: user.id,
+      job: 'extract_card',
+      entityId: entity.id,
+      entityMediaId: media.id,
+      payload: { chatId: CHAT, channel: 'whatsapp', mediaIds: [media.id] },
+    });
+    const worker = new Worker(h.repo, agent as unknown as EnrichmentAgent, h.flow, h.storage, h.embeddings as unknown as EmbeddingClient);
+    // Drive every retry; clear the backoff each round so the next tick claims it.
+    for (let i = 0; i < 5; i++) {
+      await tick(worker);
+      // Clear the real-time backoff with a far-past stamp so the memory repo's
+      // fixed test clock still sees the job as due on the next tick.
+      await h.repo.updateJob(job.id, { scheduledAt: new Date(0).toISOString() });
+    }
+    assert.equal((await h.repo.getJobById(job.id))?.status, 'failed');
+    assert.equal(h.transport.lastText(), ptBR.processingFailed('card'));
+  });
+
   test('fails a card job whose media cannot be signed, and one with no media at all', async () => {
     const h = harness();
     const agent = new FakeAgent();
@@ -176,6 +201,31 @@ describe('Worker', { concurrency: 1 }, () => {
     const worker = new Worker(h.repo, agent as unknown as EnrichmentAgent, h.flow, h.storage, h.embeddings as unknown as EmbeddingClient);
     await tick(worker);
     assert.equal(agent.runs[0]?.text, 'Padaria no centro, tel 119999');
+    assert.equal((await h.repo.getJobById(job.id))?.status, 'done');
+  });
+
+  test('enrich_text enriches from collected photos when no text was typed (card dropped under Adicionar)', async () => {
+    const h = harness();
+    const agent = new FakeAgent();
+    const { user, entity } = await seed(h);
+    await h.storage.upload({ key: 'business/card.jpg', data: Buffer.from('img'), contentType: 'image/jpeg' });
+    const card = await h.repo.createMedia({
+      entityId: entity.id,
+      storageUrl: 'business/card.jpg',
+      mimeType: 'image/jpeg',
+    });
+    const job = await h.repo.enqueueJob({
+      userId: user.id,
+      job: 'enrich_text',
+      entityId: entity.id,
+      payload: { chatId: CHAT, channel: 'whatsapp', text: '', mediaIds: [card.id] },
+    });
+    const worker = new Worker(h.repo, agent as unknown as EnrichmentAgent, h.flow, h.storage, h.embeddings as unknown as EmbeddingClient);
+    await tick(worker);
+    assert.equal(agent.runs.length, 1);
+    assert.equal(agent.runs[0]?.text, undefined);
+    assert.equal(agent.runs[0]?.imageUrls.length, 1);
+    assert.match(agent.runs[0]?.imageUrls[0] ?? '', /card\.jpg/);
     assert.equal((await h.repo.getJobById(job.id))?.status, 'done');
   });
 
