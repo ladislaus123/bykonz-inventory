@@ -189,6 +189,7 @@ export class EnrichmentAgent {
     ];
 
     let result: AgentResult | null = null;
+    let saved = false;
 
     log(
       'agent',
@@ -199,7 +200,10 @@ export class EnrichmentAgent {
         model: this.cfg.model,
         messages,
         tools: TOOLS,
-        tool_choice: 'auto',
+        // Force a tool call on the first step so the model can't just reply with
+        // prose and leave the draft empty ("Novo cadastro"); after that, let it
+        // choose (search, save, finish).
+        tool_choice: step === 0 ? 'required' : 'auto',
         temperature: 0.2,
       });
       messages.push(assistant);
@@ -218,6 +222,7 @@ export class EnrichmentAgent {
             break;
           case 'save_business':
             await this.saveBusiness(input.entityId, args);
+            saved = true;
             toolResult = 'ok: business saved';
             break;
           case 'finish':
@@ -235,6 +240,38 @@ export class EnrichmentAgent {
       }
 
       if (result) break;
+    }
+
+    // If the model never saved, make ONE forced attempt: require save_business so
+    // even a terse description ("Agência de negócios holandesa") still produces a
+    // cadastro from the context the user gave, instead of an empty "Novo cadastro".
+    if (!saved) {
+      log('agent', `entity ${input.entityId}: model never saved — forcing save_business`);
+      messages.push({
+        role: 'user',
+        content:
+          'Você ainda NÃO salvou. Chame save_business agora com os dados que conseguir extrair ' +
+          'da descrição/imagens — mesmo que parciais — usando um nome razoável e preenchendo ' +
+          'description com o que o usuário informou. Em seguida chame finish.',
+      });
+      try {
+        const forced = await this.chat.complete({
+          model: this.cfg.model,
+          messages,
+          tools: TOOLS,
+          tool_choice: { type: 'function', function: { name: 'save_business' } },
+          temperature: 0.2,
+        });
+        messages.push(forced);
+        for (const call of forced.tool_calls ?? []) {
+          if (call.function.name === 'save_business') {
+            await this.saveBusiness(input.entityId, safeParse(call.function.arguments));
+            saved = true;
+          }
+        }
+      } catch (err) {
+        logErr('agent', `forced save_business failed for entity ${input.entityId}`, err);
+      }
     }
 
     // Safety net: if the model finished without saving, persist whatever we can

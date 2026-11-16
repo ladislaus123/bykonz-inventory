@@ -127,7 +127,16 @@ describe('EnrichmentAgent', { concurrency: 1 }, () => {
     assert.equal(embeddings.texts.length, 0);
   });
 
-  test('stops after maxSteps even if the model keeps searching', async () => {
+  test('forces a save when the model replies without calling tools', async () => {
+    const { repo, chat, entity, agent } = await setup();
+    chat.queue.push({ role: 'assistant', content: 'claro, posso ajudar' }); // no tool call
+    chat.queue.push(toolMessage([{ id: 'save', name: 'save_business', args: { name: 'Agência Holandesa', description: 'Agência de negócios na Holanda.' } }]));
+    const result = await agent.run({ entityId: entity.id, text: 'Agência de negócios holandesa' });
+    assert.equal(result.name, 'Agência Holandesa');
+    assert.equal((await repo.getEntityById(entity.id))?.description, 'Agência de negócios na Holanda.');
+  });
+
+  test('stops the loop after maxSteps, then forces a save so nothing is lost', async () => {
     const { repo, chat, embeddings, entity } = await setup();
     const agent = new EnrichmentAgent(
       chat as unknown as OpenRouterChat,
@@ -136,10 +145,16 @@ describe('EnrichmentAgent', { concurrency: 1 }, () => {
       { ...agentCfg, maxSteps: 1 },
     );
     chat.queue.push(toolMessage([{ id: 's', name: 'search_web', args: { query: 'padaria' } }]));
-    chat.queue.push({ role: 'assistant', content: 'nada relevante' });
+    chat.queue.push({ role: 'assistant', content: 'nada relevante' }); // web-search result
+    // After the single loop step the model still hasn't saved; the forced save runs.
+    chat.queue.push(toolMessage([{ id: 'save', name: 'save_business', args: { name: 'Padaria Sol', description: 'Pães.' } }]));
     const result = await agent.run({ entityId: entity.id, text: 'padaria' });
-    assert.equal(result.name, 'Novo cadastro');
-    assert.equal(chat.calls.length, 2);
+    // step 0 (assistant + its web search) = 2 calls, then the forced save = 1 more.
+    assert.equal(chat.calls.length, 3);
+    // The forced save persisted the business instead of leaving an empty draft.
+    assert.equal(result.name, 'Padaria Sol');
+    assert.equal((await repo.getEntityById(entity.id))?.description, 'Pães.');
+    assert.equal(embeddings.texts.length, 1);
   });
 
   test('a contact-row failure does not roll back the saved business', async () => {

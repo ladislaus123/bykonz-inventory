@@ -44,7 +44,7 @@ export interface ChatRequest {
   model: string;
   messages: ChatMessage[];
   tools?: ToolDef[];
-  tool_choice?: 'auto' | 'none' | 'required';
+  tool_choice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
   temperature?: number;
   /** e.g. [{ id: 'web', max_results: 5 }] to enable OpenRouter web search. */
   plugins?: Array<Record<string, unknown>>;
