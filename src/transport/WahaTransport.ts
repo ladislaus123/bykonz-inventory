@@ -32,9 +32,13 @@ interface WahaMessagePayload {
   from: string;
   fromMe: boolean;
   body?: string;
+  /** Some WAHA engines deliver an image/video caption here instead of `body`. */
+  caption?: string;
   hasMedia?: boolean;
   type?: string;
-  media?: { url?: string; mimetype?: string; filename?: string } | null;
+  media?: { url?: string; mimetype?: string; filename?: string; caption?: string } | null;
+  /** Raw engine data; NOWEB/GOWS put the media caption in `_data.caption`. */
+  _data?: { caption?: string; body?: string } | null;
 }
 
 interface WahaEvent {
@@ -146,7 +150,11 @@ export class WahaTransport implements MessageTransport {
       fromMe: Boolean(p.fromMe),
       raw: p,
     };
-    if (p.body) message.text = p.body;
+    // Text, or a media caption. WAHA's engines disagree on where a photo's
+    // caption lands — WEBJS uses `body`, NOWEB/GOWS often `_data.caption` (or
+    // `caption`/`media.caption`) — so fall through them, keeping the first set.
+    const text = firstNonEmpty(p.body, p.caption, p.media?.caption, p._data?.caption, p._data?.body);
+    if (text) message.text = text;
     if (p.media?.url || p.media?.mimetype) {
       message.media = {
         ...(p.media.url ? { url: p.media.url } : {}),
@@ -303,4 +311,12 @@ function mapType(
     if (mimetype === 'application/pdf') return 'document';
   }
   return hasMedia ? 'other' : 'text';
+}
+
+/** First of the candidates that is a non-empty, non-blank string. */
+function firstNonEmpty(...candidates: Array<string | undefined | null>): string | undefined {
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length > 0) return c;
+  }
+  return undefined;
 }

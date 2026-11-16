@@ -4,6 +4,7 @@ import { describe, test } from 'node:test';
 import type { EnrichmentAgent } from '../../src/agent/EnrichmentAgent.js';
 import type { EmbeddingClient } from '../../src/embeddings/EmbeddingClient.js';
 import { ptBR } from '../../src/messages.pt-BR.js';
+import type { Repository } from '../../src/repository/Repository.js';
 import type { Entity, User } from '../../src/types/domain.js';
 import { Worker } from '../../src/worker.js';
 import { useFetch } from '../helpers/fetch-mock.js';
@@ -14,12 +15,28 @@ class FakeAgent {
   contactCalls: Array<{ text?: string; imageUrls?: string[] }> = [];
   contacts = [{ name: 'Ana', role: 'CEO' }];
   fail: Error | null = null;
+  // What the "agent" extracted. `null` name/description simulates an extraction
+  // that found nothing (the worker then routes to the description-gap path).
+  result: { name: string; summary: string; description: string | null } = {
+    name: 'Padaria Sol',
+    summary: 'Padaria no centro.',
+    description: 'Padaria no centro de São Paulo.',
+  };
+
+  constructor(private readonly repo?: Repository) {}
 
   async run(input: { entityId: string; text?: string; imageUrl?: string; imageUrls?: string[] }) {
     if (this.fail) throw this.fail;
     const imageUrls = [...(input.imageUrls ?? []), ...(input.imageUrl ? [input.imageUrl] : [])];
     this.runs.push({ entityId: input.entityId, text: input.text, imageUrls });
-    return { name: 'Padaria Sol', summary: 'Padaria no centro.' };
+    // Mirror the real agent's save_business so the worker sees a populated entity.
+    if (this.repo && (this.result.name !== 'Novo cadastro' || this.result.description)) {
+      await this.repo.updateEntity(input.entityId, {
+        name: this.result.name,
+        description: this.result.description,
+      });
+    }
+    return { name: this.result.name, summary: this.result.summary };
   }
 
   async extractContacts(input: { text?: string; imageUrls?: string[] }) {
@@ -51,7 +68,7 @@ async function store(h: Harness, entityId: string, key: string) {
 describe('Worker', { concurrency: 1 }, () => {
   test('extract_card signs every photo, proposes the result, and marks the job done', async () => {
     const h = harness();
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     const { user, entity } = await seed(h);
     await h.repo.updateEntity(entity.id, { phone: '119999' });
     const front = await store(h, entity.id, 'cards/front.jpg');
@@ -79,9 +96,33 @@ describe('Worker', { concurrency: 1 }, () => {
     assert.equal((await h.repo.getConversationState(user.id)).state, 'awaiting_decision');
   });
 
+  test('an empty extraction asks for a description instead of proposing an empty save', async () => {
+    const h = harness();
+    const agent = new FakeAgent(h.repo);
+    agent.result = { name: 'Novo cadastro', summary: 'Não consegui extrair detalhes suficientes.', description: null };
+    const { user, entity } = await seed(h);
+    const media = await store(h, entity.id, 'cards/front.jpg');
+    await h.repo.enqueueJob({
+      userId: user.id,
+      job: 'extract_card',
+      entityId: entity.id,
+      entityMediaId: media.id,
+      payload: { chatId: CHAT, channel: 'whatsapp', mediaIds: [media.id] },
+    });
+    const worker = new Worker(h.repo, agent as unknown as EnrichmentAgent, h.flow, h.storage, h.embeddings as unknown as EmbeddingClient);
+    await tick(worker);
+    // No save proposal; a gap prompt instead, and the draft is parked so a typed
+    // description can re-enrich it (together with the photo).
+    assert.equal(h.transport.sentButtons.length, 0);
+    assert.equal(h.transport.lastText(), ptBR.extractionGap);
+    const state = await h.repo.getConversationState(user.id);
+    assert.equal(state.state, 'add_collecting');
+    assert.deepEqual(state.context.mediaIds, [media.id]);
+  });
+
   test('extract_card feeds the photo caption to the agent as text', async () => {
     const h = harness();
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     const { user, entity } = await seed(h);
     const media = await store(h, entity.id, 'cards/front.jpg');
     const job = await h.repo.enqueueJob({
@@ -100,7 +141,7 @@ describe('Worker', { concurrency: 1 }, () => {
 
   test('routes the proposal back to Telegram when that is the originating channel', async () => {
     const h = harness({ channels: ['whatsapp', 'telegram'] });
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     const { user, entity } = await seed(h);
     const media = await store(h, entity.id, 'cards/front.jpg');
     await h.repo.enqueueJob({
@@ -118,7 +159,7 @@ describe('Worker', { concurrency: 1 }, () => {
 
   test('completes a card job that has no chat to answer', async () => {
     const h = harness();
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     const { user, entity } = await seed(h);
     const media = await store(h, entity.id, 'cards/front.jpg');
     const job = await h.repo.enqueueJob({
@@ -136,7 +177,7 @@ describe('Worker', { concurrency: 1 }, () => {
 
   test('retries a card job when the agent throws, and leaves it unclaimable during backoff', async () => {
     const h = harness();
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     agent.fail = new Error('model down');
     const { user, entity } = await seed(h);
     const media = await store(h, entity.id, 'cards/front.jpg');
@@ -159,7 +200,7 @@ describe('Worker', { concurrency: 1 }, () => {
 
   test('a card job that exhausts its retries tells the user it failed', async () => {
     const h = harness();
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     agent.fail = new Error('model down');
     const { user, entity } = await seed(h);
     const media = await store(h, entity.id, 'cards/front.jpg');
@@ -184,7 +225,7 @@ describe('Worker', { concurrency: 1 }, () => {
 
   test('fails a card job whose media cannot be signed, and one with no media at all', async () => {
     const h = harness();
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     const { user, entity } = await seed(h);
     const orphan = await h.repo.createMedia({ entityId: entity.id, storageUrl: 'cards/missing.jpg' });
     const unsigned = await h.repo.enqueueJob({
@@ -209,7 +250,7 @@ describe('Worker', { concurrency: 1 }, () => {
 
   test('enrich_text passes the description to the agent', async () => {
     const h = harness();
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     const { user, entity } = await seed(h);
     const job = await h.repo.enqueueJob({
       userId: user.id,
@@ -225,7 +266,7 @@ describe('Worker', { concurrency: 1 }, () => {
 
   test('enrich_text enriches from collected photos when no text was typed (card dropped under Adicionar)', async () => {
     const h = harness();
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     const { user, entity } = await seed(h);
     await h.storage.upload({ key: 'business/card.jpg', data: Buffer.from('img'), contentType: 'image/jpeg' });
     const card = await h.repo.createMedia({
@@ -250,7 +291,7 @@ describe('Worker', { concurrency: 1 }, () => {
 
   test('enrich_text without text is retried', async () => {
     const h = harness();
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     const { user, entity } = await seed(h);
     const job = await h.repo.enqueueJob({
       userId: user.id,
@@ -289,7 +330,7 @@ describe('Worker', { concurrency: 1 }, () => {
     try {
       const worker = new Worker(
         h.repo,
-        new FakeAgent() as unknown as EnrichmentAgent,
+        new FakeAgent(h.repo) as unknown as EnrichmentAgent,
         h.flow,
         h.storage,
         h.embeddings as unknown as EmbeddingClient,
@@ -321,7 +362,7 @@ describe('Worker', { concurrency: 1 }, () => {
     });
     const mock = useFetch(async () => new Response('nope', { status: 500, statusText: 'err' }));
     try {
-      const worker = new Worker(h.repo, new FakeAgent() as unknown as EnrichmentAgent, h.flow, h.storage, h.embeddings as unknown as EmbeddingClient);
+      const worker = new Worker(h.repo, new FakeAgent(h.repo) as unknown as EnrichmentAgent, h.flow, h.storage, h.embeddings as unknown as EmbeddingClient);
       await tick(worker);
     } finally {
       mock.restore();
@@ -331,7 +372,7 @@ describe('Worker', { concurrency: 1 }, () => {
 
   test('add_contact saves people from text and announces the count', async () => {
     const h = harness();
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     const { user, entity } = await seed(h);
     await h.repo.updateEntity(entity.id, { name: 'Oficina Norte' });
     const job = await h.repo.enqueueJob({
@@ -352,7 +393,7 @@ describe('Worker', { concurrency: 1 }, () => {
 
   test('add_contact from a card photo uses the signed image and can report that nobody was found', async () => {
     const h = harness();
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     agent.contacts = [];
     const { user, entity } = await seed(h);
     const media = await store(h, entity.id, 'cards/person.jpg');
@@ -373,7 +414,7 @@ describe('Worker', { concurrency: 1 }, () => {
 
   test('skips job types it does not own and jobs that are not due yet', async () => {
     const h = harness();
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     const { user, entity } = await seed(h);
     const media = await store(h, entity.id, 'cards/front.jpg');
     const ignored = await h.repo.enqueueJob({ userId: user.id, job: 'send_message', payload: {} });
@@ -394,7 +435,7 @@ describe('Worker', { concurrency: 1 }, () => {
 
   test('a second tick does not overlap the first', async () => {
     const h = harness();
-    const agent = new FakeAgent();
+    const agent = new FakeAgent(h.repo);
     const { user, entity } = await seed(h);
     const media = await store(h, entity.id, 'cards/front.jpg');
     await h.repo.enqueueJob({
@@ -431,7 +472,7 @@ describe('Worker', { concurrency: 1 }, () => {
 
   test('start is idempotent and stop clears the timer', () => {
     const h = harness();
-    const worker = new Worker(h.repo, new FakeAgent() as unknown as EnrichmentAgent, h.flow, h.storage, h.embeddings as unknown as EmbeddingClient, 60_000);
+    const worker = new Worker(h.repo, new FakeAgent(h.repo) as unknown as EnrichmentAgent, h.flow, h.storage, h.embeddings as unknown as EmbeddingClient, 60_000);
     try {
       worker.start();
       worker.start();
@@ -452,7 +493,7 @@ describe('Worker', { concurrency: 1 }, () => {
       entityMediaId: media.id,
       payload: { chatId: '42', channel: 'telegram', text: 'uma oficina' },
     });
-    const worker = new Worker(h.repo, new FakeAgent() as unknown as EnrichmentAgent, h.flow, h.storage, h.embeddings as unknown as EmbeddingClient);
+    const worker = new Worker(h.repo, new FakeAgent(h.repo) as unknown as EnrichmentAgent, h.flow, h.storage, h.embeddings as unknown as EmbeddingClient);
     await tick(worker);
     assert.match((await h.repo.getJobById(job.id))?.error ?? '', /telegram/);
   });

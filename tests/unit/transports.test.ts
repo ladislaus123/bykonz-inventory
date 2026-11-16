@@ -77,6 +77,43 @@ describe('WahaTransport', { concurrency: 1 }, () => {
     assert.equal(seen[2]?.type, 'image');
   });
 
+  test('keeps an image caption as text, wherever the WAHA engine puts it', async () => {
+    const waha = new WahaTransport({ baseUrl: 'http://waha.test', apiKey: 'k', session: 'default' });
+    const seen: IncomingMessage[] = [];
+    waha.onMessage((m) => void seen.push(m));
+
+    // WEBJS engine: caption in `body`.
+    await waha.handleWebhook({
+      event: 'message',
+      payload: {
+        id: 'cap-body',
+        from: '5511@c.us',
+        fromMe: false,
+        timestamp: 1,
+        hasMedia: true,
+        body: 'Nova empresa: Gucci Brasil',
+        media: { url: 'http://localhost:3000/api/files/a.jpg', mimetype: 'image/jpeg' },
+      },
+    });
+    // NOWEB/GOWS engine: empty body, caption in `_data.caption`.
+    await waha.handleWebhook({
+      event: 'message',
+      payload: {
+        id: 'cap-data',
+        from: '5511@c.us',
+        fromMe: false,
+        timestamp: 2,
+        hasMedia: true,
+        body: '',
+        _data: { caption: 'Maior varejista náutico do Brasil' },
+        media: { url: 'http://localhost:3000/api/files/b.jpg', mimetype: 'image/jpeg' },
+      },
+    });
+
+    assert.equal(seen.find((m) => m.id === 'cap-body')?.text, 'Nova empresa: Gucci Brasil');
+    assert.equal(seen.find((m) => m.id === 'cap-data')?.text, 'Maior varejista náutico do Brasil');
+  });
+
   test('rewrites internal media URLs onto the configured base and sends the API key', async () => {
     const waha = new WahaTransport({ baseUrl: 'https://public.example/waha/', apiKey: 'secret', session: 'default' });
     const mock = useFetch(async (url, init) => {

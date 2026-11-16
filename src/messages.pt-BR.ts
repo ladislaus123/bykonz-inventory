@@ -119,6 +119,24 @@ export const ptBR = {
     'Não entendi a opção. Responda com *1* (Adicionar negócio), *2* (Consultar), ' +
     '*3* (Adicionar contato), *4* (Adicionar cartão) ou *5* (Coleção).',
 
+  /* ---- disambiguation (search vs register) ---- */
+
+  /** Shown when a message could be either a search or a new registration. */
+  disambiguatePrompt: (phrase: string) =>
+    (phrase ? `Entendi "*${phrase}*". ` : '') +
+    'O que você quer fazer?\n\n' +
+    '*1* — Consultar (buscar um negócio que você já cadastrou)\n' +
+    '*2* — Adicionar negócio (cadastrar um negócio novo)\n\n' +
+    'Responda com *1* ou *2*.\n\n' +
+    BACK,
+
+  disambiguateConsult: 'Consultar',
+  disambiguateAdd: 'Adicionar negócio',
+
+  disambiguateNotUnderstood:
+    'Me diga *1* para *Consultar* um negócio que você já cadastrou, ou *2* para ' +
+    '*Adicionar* um negócio novo.',
+
   /* ---- Coleções ---- */
 
   collectionPrompt: (current?: string | null) =>
@@ -290,6 +308,17 @@ export const ptBR = {
     }
     return 'Não consegui concluir o processamento agora. Tente novamente em instantes.\n\n' + BACK;
   },
+
+  /**
+   * Shown when an extraction produced nothing usable (e.g. a bare photo with no
+   * caption/description). We keep the draft and ask for a description instead of
+   * offering to save an empty record; a reply re-enriches the same draft.
+   */
+  extractionGap:
+    'Não consegui extrair informações suficientes dessa imagem. Me envie uma breve ' +
+    '*descrição* do negócio (nome, segmento, cidade) — ou uma foto mais nítida — que eu ' +
+    'junto tudo e tento de novo.\n\n' +
+    BACK,
 
   /* ---- voz (Deepgram) ---- */
 

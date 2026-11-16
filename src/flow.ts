@@ -187,6 +187,15 @@ export class WhatsAppFlow {
           }
           return;
 
+        case 'disambiguate':
+          if (hasDownloadableMedia) {
+            // A photo answers neither "1" nor "2"; treat it as a fresh card.
+            await this.onCardPhoto(msg, user.id, transport);
+          } else {
+            await this.onDisambiguate(user.id, msg.chatId, text, state.context, transport);
+          }
+          return;
+
         case 'awaiting_decision': {
           const decision = parseDecision(text);
           if (decision) {
@@ -320,7 +329,18 @@ export class WhatsAppFlow {
     transport: MessageTransport,
   ): Promise<boolean> {
     if (!text.trim()) return false;
-    const { intent, query } = await this.classifyIntent(text);
+    const classified = await this.classifyIntent(text);
+    let intent = classified.intent;
+    const query = classified.query;
+    // Guard the costly, sticky "add" route: entering it parks the user in
+    // add_collecting, where every following message is read as a business
+    // description. A bare phrase ("Agência de negócios holandesa") could be a
+    // search OR a registration, so unless the message carries an explicit add cue
+    // (cadastrar / adicionar / registrar / novo negócio…), don't guess — ask.
+    if (intent === 'add' && !hasAddIntent(text)) {
+      log('flow', `intent: "add" without an explicit cue -> ask (ambiguous) for "${text}"`);
+      intent = 'ambiguous';
+    }
     log('flow', `intent: "${text}" -> ${intent}${query ? ` query="${query}"` : ''}`);
     switch (intent) {
       case 'consult':
@@ -329,6 +349,10 @@ export class WhatsAppFlow {
         return true;
       case 'add':
         await this.enterAdicionar(userId, chatId, transport);
+        return true;
+      case 'ambiguous':
+        // Could be search or registration — let the user decide.
+        await this.askConsultOrAdd(userId, chatId, query || text, transport);
         return true;
       case 'card':
         await this.repo.setConversationState(userId, 'card_await', {});
@@ -378,6 +402,47 @@ export class WhatsAppFlow {
       logErr('flow', 'intent classification failed', err);
       return { intent: 'unknown', query: '' };
     }
+  }
+
+  /* ===================== disambiguation (search vs register) ===================== */
+
+  /** Park the user and ask whether they want to Consultar or Adicionar. */
+  private async askConsultOrAdd(
+    userId: string,
+    chatId: string,
+    phrase: string,
+    transport: MessageTransport,
+  ): Promise<void> {
+    await this.repo.setConversationState(userId, 'disambiguate', { query: phrase, chatId });
+    log('flow', `disambiguate: asking consult-or-add for "${phrase}"`);
+    await transport.sendButtons(chatId, ptBR.disambiguatePrompt(phrase), [
+      { id: 'disambiguate_consult', title: ptBR.disambiguateConsult },
+      { id: 'disambiguate_add', title: ptBR.disambiguateAdd },
+    ]);
+  }
+
+  /** disambiguate: route the user's choice to search or to a new cadastro. */
+  private async onDisambiguate(
+    userId: string,
+    chatId: string,
+    text: string,
+    context: Record<string, unknown>,
+    transport: MessageTransport,
+  ): Promise<void> {
+    const choice = parseDisambiguation(text);
+    const query = typeof context.query === 'string' ? context.query : '';
+    if (choice === 'consult') {
+      await this.repo.setConversationState(userId, 'consult_await', {});
+      // Reuse the phrase they already gave; onConsultQuery handles an empty one.
+      await this.onConsultQuery(userId, chatId, query, transport);
+      return;
+    }
+    if (choice === 'add') {
+      await this.enterAdicionar(userId, chatId, transport);
+      return;
+    }
+    // Neither 1 nor 2 — re-ask without losing the remembered phrase.
+    await transport.sendText(chatId, ptBR.disambiguateNotUnderstood);
   }
 
   /* ===================== Adicionar ===================== */
@@ -1174,6 +1239,23 @@ export class WhatsAppFlow {
       { id: 'reject', title: ptBR.reject },
     ]);
   }
+
+  /**
+   * Called by the worker when an extraction produced nothing usable (a bare photo
+   * with no caption/description). Instead of offering to save an empty record, we
+   * keep the draft (and its photos) in `add_collecting` and ask for a description;
+   * a typed reply then re-enriches the SAME entity together with the photo(s).
+   */
+  async presentExtractionGap(
+    userId: string,
+    chatId: string,
+    channel: Channel,
+    entityId: string,
+    mediaIds: string[],
+  ): Promise<void> {
+    await this.repo.setConversationState(userId, 'add_collecting', { entityId, chatId, mediaIds });
+    await this.transports.get(channel).sendText(chatId, ptBR.extractionGap);
+  }
 }
 
 function extForMime(mime: string): string {
@@ -1216,6 +1298,20 @@ function parseGreeting(text: string): { showMenu: boolean; rest: string } {
 /** Finish words that shouldn't be mistaken for a business description. */
 function isFinishWord(text: string): boolean {
   return /^(pronto|finalizar|concluir|terminar|fim|ok)$/i.test(text.trim());
+}
+
+/**
+ * True when a message carries an explicit intent to REGISTER a new business —
+ * a cadastro verb (cadastrar / adicionar / registrar / incluir / criar) or a
+ * "novo negócio / nova empresa" phrase. Used to gate the sticky "add" route: a
+ * bare business mention without any of these is treated as a search instead.
+ */
+function hasAddIntent(text: string): boolean {
+  const t = text.toLowerCase();
+  return (
+    /\b(cadastr|adicion|registr|inclu[íi]|cria[rndo])/.test(t) ||
+    /\bnov[oa]s?\s+(neg[óo]cio|empresa|cadastro|contato|cart[ãa]o)/.test(t)
+  );
 }
 
 /**
@@ -1333,24 +1429,30 @@ export type Intent =
   | 'accept'
   | 'reject'
   | 'menu'
+  | 'ambiguous'
   | 'unknown';
 
 const INTENT_SYSTEM =
   'Você roteia mensagens de um assistente de WhatsApp que cataloga negócios a partir de ' +
   'cartões de visita. O usuário mandou uma mensagem que NÃO era uma opção de menu nem uma ' +
   'resposta esperada. Descubra a INTENÇÃO dela e classifique em UMA destas:\n' +
-  '- "consultar": procurar/buscar negócios que ele já cadastrou (ex.: "shopping marítimo", ' +
-  '"restaurantes em Amsterdam", "quais peguei na feira?"). É a intenção mais comum quando ele ' +
-  'apenas cita um nome, ramo ou lugar.\n' +
-  '- "adicionar": cadastrar um negócio novo descrevendo em texto.\n' +
+  '- "consultar": procurar/buscar negócios que ele já cadastrou, com um VERBO ou pista de ' +
+  'busca ("procurar...", "tem...", "quais...", "onde...", "me mostra...", "ver os...").\n' +
+  '- "adicionar": cadastrar um negócio novo — SOMENTE quando ele diz explicitamente que quer ' +
+  'cadastrar/adicionar/registrar/incluir um negócio novo ("quero cadastrar...", "adiciona a ' +
+  'empresa...", "registrar um negócio").\n' +
+  '- "ambiguo": a mensagem é só o NOME, RAMO ou LUGAR de um negócio, sem verbo que diga se é ' +
+  'buscar ou cadastrar (ex.: "Agência de negócios holandesa", "hospedagem em São Francisco do ' +
+  'Sul", "shopping marítimo"). Nesses casos NÃO adivinhe entre consultar e adicionar — use ' +
+  '"ambiguo" para perguntarmos ao usuário. Na dúvida entre consultar e adicionar, use "ambiguo".\n' +
   '- "cartao": escanear/enviar a foto de um cartão de visita.\n' +
   '- "contato": adicionar uma PESSOA de contato a um negócio existente.\n' +
   '- "colecao": agrupar cartões numa coleção / trocar a coleção ativa.\n' +
   '- "aceitar" / "recusar": confirmar ou rejeitar algo que foi proposto.\n' +
   '- "menu": pediu para ver as opções/ajuda.\n' +
   '- "desconhecido": nada disso ou impossível saber.\n\n' +
-  'Em "query", devolva só o texto de busca limpo quando a intenção for "consultar" (ex.: ' +
-  '"shopping marítimo"); caso contrário use string vazia.\n' +
+  'Em "query", devolva o texto limpo do negócio (nome/ramo/lugar) quando a intenção for ' +
+  '"consultar" ou "ambiguo" (ex.: "shopping marítimo"); caso contrário use string vazia.\n' +
   'Responda APENAS com JSON: {"intent":"<uma das opções>","query":"<texto ou vazio>"}.';
 
 /** Parse the intent classifier's JSON reply. Unknown/garbled -> {unknown,''}. */
@@ -1385,6 +1487,20 @@ function parseIntent(text: string): { intent: Intent; query: string } {
     recusar: 'reject',
     reject: 'reject',
     menu: 'menu',
+    ambiguo: 'ambiguous',
+    'ambíguo': 'ambiguous',
+    ambiguous: 'ambiguous',
   };
   return { intent: map[raw] ?? 'unknown', query };
+}
+
+/** Parse a Consultar(1) / Adicionar(2) disambiguation reply. */
+function parseDisambiguation(text: string): 'consult' | 'add' | null {
+  const t = text.trim().toLowerCase();
+  if (/^(1|consultar|consulta|buscar|busca|procurar|pesquisar|ver)\b/.test(t)) return 'consult';
+  if (/^(2|adicionar|adiciona|cadastrar|cadastra|registrar|novo|nova)\b/.test(t)) return 'add';
+  // Button ids, if the transport delivers them verbatim.
+  if (t === 'disambiguate_consult') return 'consult';
+  if (t === 'disambiguate_add') return 'add';
+  return null;
 }

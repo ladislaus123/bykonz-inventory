@@ -17,7 +17,7 @@ import { log, logErr } from './log.js';
 import type { Repository } from './repository/Repository.js';
 import type { Storage } from './storage/Storage.js';
 import type { Channel } from './transport/MessageTransport.js';
-import type { Job, JobType } from './types/domain.js';
+import type { Entity, Job, JobType } from './types/domain.js';
 
 /** Job kinds this worker knows how to run; others are left for future workers. */
 const HANDLED: ReadonlySet<JobType> = new Set<JobType>([
@@ -261,7 +261,33 @@ export class Worker {
     // Route the proposal back on the channel the request came in on (older jobs
     // predating multi-channel default to WhatsApp).
     const channel: Channel = job.payload.channel === 'telegram' ? 'telegram' : 'whatsapp';
+
+    // Did the agent actually extract anything? A bare photo with no caption and no
+    // description yields an empty "Novo cadastro" — don't offer to save that; keep
+    // the draft and ask for a description instead. (When the user DID caption the
+    // photo, the caption is enriched into the entity, so this won't fire.)
+    const entity = await this.repo.getEntityById(job.entityId!).catch(() => null);
+    if (entity && isEmptyExtraction(entity)) {
+      const mediaIds = Array.isArray(job.payload.mediaIds)
+        ? (job.payload.mediaIds as string[]).filter((id) => typeof id === 'string')
+        : [];
+      await this.flow.presentExtractionGap(job.userId, chatId, channel, job.entityId!, mediaIds);
+      log('worker', `job ${job.id}: empty extraction, asked ${chatId} for a description`);
+      return;
+    }
+
     await this.flow.presentProposal(job.userId, chatId, channel, job.entityId!, result);
     log('worker', `job ${job.id}: proposal sent to ${chatId} on ${channel}`);
   }
+}
+
+/**
+ * An extraction produced nothing usable: the draft still has its default name and
+ * no description or contact detail. Saving it would create an empty record.
+ */
+function isEmptyExtraction(e: Entity): boolean {
+  const name = (e.name ?? '').trim().toLowerCase();
+  const hasName = name.length > 0 && name !== 'novo cadastro';
+  const hasDetail = Boolean(e.description || e.phone || e.email || e.website || e.address || e.category);
+  return !hasName && !hasDetail;
 }

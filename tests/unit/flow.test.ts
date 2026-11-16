@@ -740,6 +740,60 @@ describe('WhatsAppFlow decisions, voice, and failures', { concurrency: 1 }, () =
 });
 
 describe('WhatsAppFlow intent routing (fallback over the state machine)', { concurrency: 1 }, () => {
+  test('an ambiguous business phrase asks whether to search or register', async () => {
+    const h = harness();
+    h.chat.queue.push(assistant('{"intent":"ambiguo","query":"Agência de negócios holandesa"}'));
+    await h.flow.handle(textMsg('Agência de negócios holandesa'));
+    const buttons = h.transport.sentButtons.at(-1);
+    assert.equal(buttons?.body, ptBR.disambiguatePrompt('Agência de negócios holandesa'));
+    assert.deepEqual(buttons?.buttons.map((b) => b.id), ['disambiguate_consult', 'disambiguate_add']);
+    const st = await h.repo.getConversationState(await userId(h));
+    assert.equal(st.state, 'disambiguate');
+    assert.equal(st.context.query, 'Agência de negócios holandesa');
+  });
+
+  test('a bare phrase the classifier labels "add" is still disambiguated, not registered', async () => {
+    const h = harness();
+    h.chat.queue.push(assistant('{"intent":"adicionar","query":"Agência holandesa"}'));
+    await h.flow.handle(textMsg('Agência holandesa'));
+    // No explicit add cue -> we ask instead of dropping into the cadastro flow.
+    assert.equal((await h.repo.getConversationState(await userId(h))).state, 'disambiguate');
+  });
+
+  test('an explicit "quero cadastrar…" still goes straight to Adicionar', async () => {
+    const h = harness();
+    h.chat.queue.push(assistant('{"intent":"adicionar","query":""}'));
+    await h.flow.handle(textMsg('quero cadastrar a padaria do João'));
+    assert.equal((await h.repo.getConversationState(await userId(h))).state, 'add_collecting');
+  });
+
+  test('choosing Consultar runs the search with the remembered phrase', async () => {
+    const h = harness();
+    h.chat.queue.push(assistant('{"intent":"ambiguo","query":"shopping marítimo"}'));
+    await h.flow.handle(textMsg('shopping marítimo'));
+    await h.flow.handle(textMsg('1'));
+    assert.equal(h.transport.lastText(), ptBR.consultNoResults);
+    assert.equal((await h.repo.getConversationState(await userId(h))).state, 'idle');
+  });
+
+  test('choosing Adicionar starts a new cadastro', async () => {
+    const h = harness();
+    h.chat.queue.push(assistant('{"intent":"ambiguo","query":"Agência holandesa"}'));
+    await h.flow.handle(textMsg('Agência holandesa'));
+    await h.flow.handle(textMsg('2'));
+    assert.equal((await h.repo.getConversationState(await userId(h))).state, 'add_collecting');
+    assert.equal(h.transport.lastText(), ptBR.addPrompt);
+  });
+
+  test('an unrecognised reply while disambiguating re-asks', async () => {
+    const h = harness();
+    h.chat.queue.push(assistant('{"intent":"ambiguo","query":"x"}'));
+    await h.flow.handle(textMsg('x'));
+    await h.flow.handle(textMsg('talvez'));
+    assert.equal(h.transport.lastText(), ptBR.disambiguateNotUnderstood);
+    assert.equal((await h.repo.getConversationState(await userId(h))).state, 'disambiguate');
+  });
+
   test('a stray message in idle is classified and routed into Consultar', async () => {
     const h = harness();
     h.chat.queue.push(assistant('{"intent":"consultar","query":"shopping marítimo"}'));

@@ -30,7 +30,8 @@ export type ConversationStateName =
   | 'contact_find'
   | 'contact_await'
   | 'collection_await'
-  | 'awaiting_decision';
+  | 'awaiting_decision'
+  | 'disambiguate';
 
 /** A pgvector embedding is transported as a plain number[] (length = EMBEDDING_DIMENSIONS). */
 export type Embedding = number[];
