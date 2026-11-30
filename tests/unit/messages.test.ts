@@ -45,10 +45,9 @@ describe('pt-BR copy', { concurrency: 1 }, () => {
       category: 'Vestuário',
       description: 'Roupas',
       phone: '118888',
-      similarity: 0.256,
     });
     assert.match(block, /\*Beta\*/);
-    assert.match(block, /26% compatível/);
+    assert.doesNotMatch(block, /compatível/);
     assert.match(block, /Telefone: 118888/);
     const people = ptBR.consultContacts([
       { name: 'Ana', role: 'CEO', phone: '117777', email: 'ana@x.test' },

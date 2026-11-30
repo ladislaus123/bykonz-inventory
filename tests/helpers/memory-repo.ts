@@ -275,6 +275,32 @@ export class MemoryRepository implements Repository {
       .slice(0, opts?.limit ?? 20);
   }
 
+  async findEntitiesByName(
+    name: string,
+    opts?: { status?: EntityStatus; limit?: number },
+  ): Promise<EntityMatch[]> {
+    const q = name.trim().toLowerCase();
+    if (q.length < 2) return [];
+    const out: EntityMatch[] = [];
+    for (const entity of this.entities.values()) {
+      const ename = entity.name?.trim().toLowerCase();
+      if (!ename || !ename.includes(q)) continue;
+      if (opts?.status && entity.status !== opts.status) continue;
+      out.push({
+        id: entity.id,
+        name: entity.name,
+        description: entity.description,
+        metadata: entity.metadata,
+        status: entity.status,
+        createdBy: entity.createdBy,
+        similarity: ename === q ? 1 : 0.9,
+      });
+    }
+    return out
+      .sort((a, b) => b.similarity - a.similarity)
+      .slice(0, opts?.limit ?? 20);
+  }
+
   async createMedia(input: NewEntityMedia): Promise<EntityMedia> {
     this.mustEntity(input.entityId);
     const media: EntityMedia = {

@@ -334,6 +334,27 @@ describe('WhatsAppFlow consultar', { concurrency: 1 }, () => {
     assert.match(h.transport.sentImages[0]?.image.url ?? '', /cards\/beta\.jpg/);
   });
 
+  test('a brand-name query returns only that business, dropping same-domain neighbours', async () => {
+    const h = harness();
+    await confirmed(h, 'Actisense', [1, 0, 0, 0]);
+    await confirmed(h, 'Marítima Eletrônica', [0.97, 0.24, 0, 0]); // same domain, close vector
+    h.embeddings.queue.push([1, 0, 0, 0]);
+    // Reranker: Actisense is a direct hit (2), the neighbour merely adjacent (1).
+    // Because the query matches a business NAME, the adjacent tier is dropped.
+    h.chat.queue.push(assistant('{"1":2,"2":1}'));
+
+    const id = await userId(h);
+    await h.repo.setConversationState(id, 'consult_await', {});
+    await h.flow.handle(textMsg('Actisense'));
+
+    const texts = h.transport.sentText.map((item) => item.text);
+    assert.ok(texts.includes(ptBR.consultHeader(1)));
+    assert.ok(texts.some((text) => text.includes('Actisense')));
+    assert.ok(texts.every((text) => !text.includes('Marítima Eletrônica')));
+    // Compatibility percentage is no longer shown to the user.
+    assert.ok(texts.every((text) => !text.includes('compatível')));
+  });
+
   test('falls back to a similarity gap when the reranker returns nothing usable', async () => {
     const h = harness();
     await confirmed(h, 'Alfa', [1, 0, 0, 0]);

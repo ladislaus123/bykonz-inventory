@@ -592,10 +592,13 @@ export class WhatsAppFlow {
         return;
       }
       const candidates = entities.map(entityToMatch);
-      // If the user asked for something specific WITHIN the collection, rerank by it.
-      const ranked = resolved.residual
-        ? await this.rerankMatches(resolved.residual, candidates)
-        : candidates;
+      // If the user asked for something specific WITHIN the collection, rerank by
+      // it (direct hits first, then adjacent — the whole collection is in scope).
+      let ranked = candidates;
+      if (resolved.residual) {
+        const r = await this.rerankMatches(resolved.residual, candidates);
+        ranked = [...r.direct, ...r.adjacent];
+      }
       matches = ranked.slice(0, CONSULT_COLLECTION_MAX);
       header = ptBR.consultCollectionHeader(resolved.collection.name, matches.length);
       log('flow', `consultar: scoped to collection "${resolved.collection.name}" -> ${matches.length} result(s)`);
@@ -625,7 +628,6 @@ export class WhatsAppFlow {
           email: entity.email,
           website: entity.website,
           address: entity.address,
-          similarity: match.similarity,
         }),
       );
       // Extra contacts (beyond the entity's primary fields), if any.
@@ -687,13 +689,19 @@ export class WhatsAppFlow {
   }
 
   private async searchConfirmed(query: string): Promise<EntityMatch[]> {
-    // Two independent lookups, always run together and merged (no mode switch):
-    //  - a direct contact-name lookup, for queries that name a PERSON (CEO,
+    // Three independent lookups, always run together and merged (no mode switch):
+    //  - a direct BUSINESS-name lookup, for a brand/proper-name query
+    //    ("Actisense") that names the business itself;
+    //  - a direct CONTACT-name lookup, for queries that name a PERSON (CEO,
     //    sales rep, …) whose name lives in entity_contacts and never reaches
     //    the description embedding; and
     //  - the semantic vector search + LLM rerank, for everything else.
-    // A name query yields contact hits and (usually) an empty reranked list; a
-    // concept query yields no contact hits and the usual semantic results.
+    const byNameP = this.repo
+      .findEntitiesByName(query, { status: 'confirmed', limit: CONSULT_CANDIDATES })
+      .catch((err) => {
+        logErr('flow', 'consultar: name lookup failed, using semantic only', err);
+        return [] as EntityMatch[];
+      });
     const byContactP = this.repo
       .findEntitiesByContactName(query, { status: 'confirmed', limit: CONSULT_CANDIDATES })
       .catch((err) => {
@@ -709,14 +717,26 @@ export class WhatsAppFlow {
     });
     const reranked = await this.rerankMatches(query, candidates);
 
-    const byContact = await byContactP;
-    // Contact-name hits first (they answer an explicit name query precisely),
-    // then the semantic matches; dedupe by entity id.
-    const matches = dedupeById([...byContact, ...reranked]);
+    const [byName, byContact] = await Promise.all([byNameP, byContactP]);
+
+    // A direct business-name or contact-name hit means the user is looking up a
+    // SPECIFIC business, not a category. In that case keep only precise results —
+    // the name/contact hits plus the semantic DIRECT hits — and drop the
+    // "adjacent" (same-domain) tier that would otherwise pull in neighbours
+    // (e.g. searching "Actisense" must not return other maritime-electronics
+    // businesses). With no name/contact hit it's a concept query, so adjacency
+    // is kept for recall ("calças" -> "calçados").
+    const isNameLookup = byName.length > 0 || byContact.length > 0;
+    const semantic = isNameLookup ? reranked.direct : [...reranked.direct, ...reranked.adjacent];
+
+    // Name hits first (most precise), then contact hits, then semantic; dedupe.
+    const matches = dedupeById([...byName, ...byContact, ...semantic]);
     log(
       'flow',
-      `search: query="${query}" -> ${byContact.length} contact-name + ${candidates.length} vector ` +
-        `candidate(s) -> ${matches.length} match(es)`,
+      `search: query="${query}" -> ${byName.length} name + ${byContact.length} contact-name + ` +
+        `${candidates.length} vector candidate(s) [${reranked.direct.length} direct, ` +
+        `${reranked.adjacent.length} adjacent${isNameLookup ? ', adjacent dropped (name lookup)' : ''}] ` +
+        `-> ${matches.length} match(es)`,
     );
     return matches;
   }
@@ -727,11 +747,16 @@ export class WhatsAppFlow {
    * businesses that directly match AND those in a related/adjacent domain
    * (e.g. a query for "calças" should surface a "calçados"/clothing store — all
    * vestuário), excluding only the clearly-unrelated (a restaurant query must
-   * not return an offroad-parts shop). The model returns candidate numbers,
-   * most relevant first; falls back to a similarity gap if the call fails.
+   * not return an offroad-parts shop). Returns two tiers so callers can decide
+   * whether to keep the adjacent ones: `direct` (atende diretamente) and
+   * `adjacent` (relacionado), each most-relevant first. Falls back to a
+   * similarity gap (all as `direct`) if the call fails.
    */
-  private async rerankMatches(query: string, candidates: EntityMatch[]): Promise<EntityMatch[]> {
-    if (candidates.length <= 1) return candidates;
+  private async rerankMatches(
+    query: string,
+    candidates: EntityMatch[],
+  ): Promise<{ direct: EntityMatch[]; adjacent: EntityMatch[] }> {
+    if (candidates.length <= 1) return { direct: candidates, adjacent: [] };
 
     const list = candidates
       .map((c, i) => {
@@ -764,12 +789,18 @@ export class WhatsAppFlow {
       const raw = typeof res.content === 'string' ? res.content : '';
       const picked = parseScoreMap(raw, candidates.length);
       if (picked === null) throw new Error('unparseable rerank response');
-      // picked holds candidate numbers scored >= 1, best score first.
-      return picked.map((n) => candidates[n - 1]!);
+      return {
+        direct: picked.direct.map((n) => candidates[n - 1]!),
+        adjacent: picked.adjacent.map((n) => candidates[n - 1]!),
+      };
     } catch (err) {
       logErr('flow', 'consultar: rerank failed, falling back to similarity gap', err);
       const top = candidates[0]!.similarity;
-      return candidates.filter((c) => c.similarity >= top - CONSULT_FALLBACK_GAP);
+      // Can't tier without the model; treat the near-top cluster as direct hits.
+      return {
+        direct: candidates.filter((c) => c.similarity >= top - CONSULT_FALLBACK_GAP),
+        adjacent: [],
+      };
     }
   }
 
@@ -1337,12 +1368,14 @@ function parseMenuChoice(text: string): 'add' | 'card' | 'consult' | 'contact' |
 }
 
 /**
- * Parse the rerank model's `{itemNumber: score}` reply into the candidate
- * numbers scored >= 1 (relevant), best score first, ties keeping vector order.
- * Returns null if no JSON object is found (caller falls back); an empty array is
- * a valid "nothing relevant" answer.
+ * Parse the rerank model's `{itemNumber: score}` reply into two tiers of
+ * candidate numbers, each keeping vector (candidate) order:
+ *   - `direct`:   scored >= 2 (atende diretamente à busca);
+ *   - `adjacent`: scored === 1 (relacionado/adjacente).
+ * Scores of 0 (and anything out of range) are dropped. Returns null if no JSON
+ * object is found (caller falls back); empty tiers are a valid "nothing" answer.
  */
-function parseScoreMap(text: string, max: number): number[] | null {
+function parseScoreMap(text: string, max: number): { direct: number[]; adjacent: number[] } | null {
   const m = text.match(/\{[^}]*\}/);
   if (!m) return null;
   let obj: unknown;
@@ -1352,17 +1385,19 @@ function parseScoreMap(text: string, max: number): number[] | null {
     return null;
   }
   if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) return null;
-  const scored: Array<{ n: number; s: number }> = [];
+  const direct: number[] = [];
+  const adjacent: number[] = [];
   for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
     const n = Number(k);
     const s = typeof v === 'number' ? v : Number(v);
-    if (Number.isInteger(n) && n >= 1 && n <= max && Number.isFinite(s) && s >= 1) {
-      scored.push({ n, s });
-    }
+    if (!Number.isInteger(n) || n < 1 || n > max || !Number.isFinite(s)) continue;
+    if (s >= 2) direct.push(n);
+    else if (s >= 1) adjacent.push(n);
   }
-  // Higher score first; preserve the candidates' (similarity) order within a tie.
-  scored.sort((a, b) => b.s - a.s || a.n - b.n);
-  return scored.map((x) => x.n);
+  // Preserve the candidates' (similarity) order within each tier.
+  direct.sort((a, b) => a - b);
+  adjacent.sort((a, b) => a - b);
+  return { direct, adjacent };
 }
 
 /** Keep the first occurrence of each entity id, preserving order. */

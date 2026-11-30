@@ -217,9 +217,8 @@ export const ptBR = {
     email?: string | null;
     website?: string | null;
     address?: string | null;
-    similarity: number;
   }) => {
-    const lines = [`*${e.name}*  (${Math.round(e.similarity * 100)}% compatível)`];
+    const lines = [`*${e.name}*`];
     if (e.category) lines.push(e.category);
     if (e.description) lines.push(`\n${e.description}`);
     const contacts: string[] = [];

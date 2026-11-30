@@ -269,6 +269,41 @@ export class SupabaseRepository implements Repository {
     return [...byId.values()].sort((a, b) => b.similarity - a.similarity);
   }
 
+  async findEntitiesByName(
+    name: string,
+    opts?: { status?: EntityStatus; limit?: number },
+  ): Promise<EntityMatch[]> {
+    const q = name.trim();
+    if (q.length < 2) return []; // too short to be a meaningful name lookup
+
+    let query = this.db
+      .from('entities')
+      .select('id,name,description,metadata,status,created_by')
+      .ilike('name', `%${escapeLike(q)}%`)
+      .limit(opts?.limit ?? 20);
+    if (opts?.status) query = query.eq('status', opts.status);
+
+    const { data, error } = await query;
+    if (error) throw mapError('findEntitiesByName', error);
+
+    const needle = q.toLowerCase();
+    return ((data ?? []) as Row[])
+      .map((e) => {
+        const exact = typeof e.name === 'string' && e.name.trim().toLowerCase() === needle;
+        return {
+          id: e.id,
+          name: e.name,
+          description: e.description ?? null,
+          metadata: e.metadata ?? {},
+          status: e.status,
+          createdBy: e.created_by,
+          // Exact name match ranks above a substring hit, both above semantics.
+          similarity: exact ? 1 : 0.9,
+        } as EntityMatch;
+      })
+      .sort((a, b) => b.similarity - a.similarity);
+  }
+
   /* ======================= entity_media ======================= */
 
   async createMedia(input: NewEntityMedia): Promise<EntityMedia> {

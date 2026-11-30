@@ -70,6 +70,18 @@ export interface Repository {
     name: string,
     opts?: { status?: EntityStatus; limit?: number },
   ): Promise<EntityMatch[]>;
+  /**
+   * Direct (case-insensitive substring) lookup of businesses by their OWN name —
+   * the precise path for a brand/proper-name query (e.g. "Actisense"), which the
+   * semantic search can only reach approximately, dragging in same-domain
+   * neighbours. Returns one EntityMatch per entity (deduped), where `similarity`
+   * is 1 for an exact name match and 0.9 for a substring match, so callers can
+   * rank these ahead of semantic hits and treat the query as a name lookup.
+   */
+  findEntitiesByName(
+    name: string,
+    opts?: { status?: EntityStatus; limit?: number },
+  ): Promise<EntityMatch[]>;
 
   /* ---------------- entity_media ---------------- */
   createMedia(input: NewEntityMedia): Promise<EntityMedia>;

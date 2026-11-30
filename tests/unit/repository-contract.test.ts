@@ -121,6 +121,44 @@ describe('repository contract (in-memory)', { concurrency: 1 }, () => {
     assert.deepEqual(await repo.findEntitiesByContactName('x'), []); // too short
   });
 
+  test('finds businesses by their own name, confirmed-only, exact ranked first', async () => {
+    const repo = new MemoryRepository();
+    const owner = await repo.createUser({ name: 'Ana' });
+    const brand = await repo.createEntity({
+      name: 'Actisense',
+      description: 'eletrônicos marítimos NMEA',
+      status: 'confirmed',
+      createdBy: owner.id,
+    });
+    const neighbour = await repo.createEntity({
+      name: 'Marítima Eletrônica',
+      description: 'eletrônicos marítimos NMEA', // same domain, different name
+      status: 'confirmed',
+      createdBy: owner.id,
+    });
+    const draft = await repo.createEntity({
+      name: 'Actisense Rascunho',
+      description: 'pendente',
+      status: 'pending_review',
+      createdBy: owner.id,
+    });
+
+    // Exact name match ranks first; the same-domain neighbour is NOT returned
+    // (its name doesn't contain the query); the pending entity is excluded.
+    const hits = await repo.findEntitiesByName('actisense', { status: 'confirmed' });
+    assert.deepEqual(hits.map((h) => h.id), [brand.id]);
+    assert.equal(hits[0]?.similarity, 1);
+    assert.ok(!hits.some((h) => h.id === neighbour.id));
+    assert.ok(!hits.some((h) => h.id === draft.id));
+
+    // A substring query matches by name and ranks as a 0.9 (non-exact) hit.
+    const partial = await repo.findEntitiesByName('actis', { status: 'confirmed' });
+    assert.deepEqual(partial.map((h) => h.id), [brand.id]);
+    assert.equal(partial[0]?.similarity, 0.9);
+
+    assert.deepEqual(await repo.findEntitiesByName('x'), []); // too short
+  });
+
   test('lists a collection newest first and can filter by status', async () => {
     const repo = new MemoryRepository();
     const user = await repo.createUser({ name: 'Ana' });
