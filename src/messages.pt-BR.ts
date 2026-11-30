@@ -106,9 +106,8 @@ export const ptBR = {
     '*1* — Adicionar um negócio\n' +
     '*2* — Consultar negócios\n' +
     '*3* — Adicionar um contato a um negócio\n' +
-    '*4* — Adicionar um cartão de visita\n' +
-    '*5* — Agrupar cartões em uma coleção\n\n' +
-    'Responda com *1*, *2*, *3*, *4* ou *5*. (Você também pode enviar a foto de um cartão — ou ' +
+    '*4* — Agrupar cartões em uma coleção\n\n' +
+    'Responda com *1*, *2*, *3* ou *4*. (Você também pode enviar a foto de um cartão — ou ' +
     'um áudio — a qualquer momento.)',
 
   /** Appended to the menu when the user has an active collection. */
@@ -117,7 +116,7 @@ export const ptBR = {
 
   menuNotUnderstood:
     'Não entendi a opção. Responda com *1* (Adicionar negócio), *2* (Consultar), ' +
-    '*3* (Adicionar contato), *4* (Adicionar cartão) ou *5* (Coleção).',
+    '*3* (Adicionar contato) ou *4* (Coleção).',
 
   /* ---- disambiguation (search vs register) ---- */
 
@@ -161,10 +160,11 @@ export const ptBR = {
     BACK,
 
   addPrompt:
-    'Certo! Descreva o negócio em *texto* — nome e qualquer informação relevante ' +
-    '(segmento, cidade, telefone, site, etc.).\n\n' +
-    'Você também pode enviar *fotos* do negócio ou do cartão. Vou organizar tudo e te ' +
-    'mostrar um resumo para confirmar.\n\n' +
+    'Certo! Você pode *descrever o negócio em texto* — nome e qualquer informação ' +
+    'relevante (segmento, cidade, telefone, site, etc.) — *ou enviar a foto de um ' +
+    'cartão de visita* para eu ler automaticamente.\n\n' +
+    'Pode combinar os dois: envie as *fotos* e acrescente uma descrição. Vou organizar ' +
+    'tudo e te mostrar um resumo para confirmar.\n\n' +
     BACK,
 
   addNeedDescription:

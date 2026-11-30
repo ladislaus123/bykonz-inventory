@@ -40,14 +40,18 @@ describe('WhatsAppFlow menu and escape hatch', { concurrency: 1 }, () => {
 
   test('menu words and numbers select the right state, including the cartão/adicionar distinction', async () => {
     const cases: Array<{ text: string; state: string; snippet: string }> = [
-      { text: '1', state: 'add_collecting', snippet: 'Descreva o negócio' },
-      { text: 'adicionar', state: 'add_collecting', snippet: 'Descreva o negócio' },
+      { text: '1', state: 'add_collecting', snippet: 'descrever o negócio' },
+      { text: 'adicionar', state: 'add_collecting', snippet: 'descrever o negócio' },
       { text: '2', state: 'consult_await', snippet: 'O que você procura?' },
       { text: 'consultar', state: 'consult_await', snippet: 'O que você procura?' },
       { text: '3', state: 'contact_find', snippet: 'adicionar uma pessoa' },
       { text: 'contato', state: 'contact_find', snippet: 'adicionar uma pessoa' },
-      { text: '4', state: 'card_await', snippet: 'foto do cartão' },
+      // "Adicionar cartão" no longer has a digit (folded into option 1), but the
+      // keyword still reaches the dedicated card-capture flow.
+      { text: 'cartão', state: 'card_await', snippet: 'foto do cartão' },
       { text: 'adicionar cartão', state: 'card_await', snippet: 'foto do cartão' },
+      { text: '4', state: 'collection_await', snippet: 'nome para a coleção' },
+      // "5" still maps to the collection flow for anyone echoing the old numbering.
       { text: '5', state: 'collection_await', snippet: 'nome para a coleção' },
       { text: 'coleção', state: 'collection_await', snippet: 'nome para a coleção' },
     ];
@@ -154,7 +158,7 @@ describe('WhatsAppFlow business card', { concurrency: 1 }, () => {
   test('choosing "Adicionar cartão" trusts the user and skips the card check', async () => {
     const h = harness();
     await h.flow.handle(textMsg('oi'));
-    await h.flow.handle(textMsg('4'));
+    await h.flow.handle(textMsg('cartão'));
     await h.flow.handle(imageMsg());
     // No vision classification call was made; card wording is used directly.
     assert.equal(h.chat.calls.length, 0);
@@ -193,13 +197,27 @@ describe('WhatsAppFlow business card', { concurrency: 1 }, () => {
     assert.deepEqual(await h.repo.listJobsByUser(id), []);
   });
 
-  test('menu option 4 waits for a photo, and a photo sent from the menu starts a card', async () => {
+  test('menu option 4 opens the collection flow', async () => {
     const h = harness();
     await h.flow.handle(textMsg('oi'));
     await h.flow.handle(textMsg('4'));
+    assert.equal((await h.repo.getConversationState(await userId(h))).state, 'collection_await');
+  });
+
+  test('"cartão" still routes to the dedicated card-capture flow', async () => {
+    const h = harness();
+    await h.flow.handle(textMsg('oi'));
+    await h.flow.handle(textMsg('cartão'));
     assert.equal(h.transport.lastText(), ptBR.cardAwaitPrompt);
     await h.flow.handle(textMsg('ainda não'));
     assert.equal(h.transport.lastText(), ptBR.cardAwaitPrompt);
+    await h.flow.handle(imageMsg());
+    assert.equal((await h.repo.getConversationState(await userId(h))).state, 'card_collecting');
+  });
+
+  test('a photo sent straight from the menu starts a card', async () => {
+    const h = harness();
+    await h.flow.handle(textMsg('oi'));
     await h.flow.handle(imageMsg());
     assert.equal((await h.repo.getConversationState(await userId(h))).state, 'card_collecting');
   });
@@ -548,7 +566,7 @@ describe('WhatsAppFlow contacts and collections', { concurrency: 1 }, () => {
   test('names, shows, and clears the active collection, and stamps it on new cards', async () => {
     const h = harness();
     await h.flow.handle(textMsg('oi'));
-    await h.flow.handle(textMsg('5'));
+    await h.flow.handle(textMsg('4'));
     await h.flow.handle(textMsg('   '));
     assert.equal(h.transport.lastText(), ptBR.collectionPrompt());
     await h.flow.handle(textMsg('Feira Rio'));
@@ -568,12 +586,12 @@ describe('WhatsAppFlow contacts and collections', { concurrency: 1 }, () => {
     assert.equal((await h.repo.getEntityById(entityId))?.collectionId, collection?.id);
 
     await h.flow.handle(textMsg('oi'));
-    await h.flow.handle(textMsg('5'));
+    await h.flow.handle(textMsg('4'));
     await h.flow.handle(textMsg('feira rio'));
     assert.equal((await h.repo.listCollectionsByUser(id)).length, 1);
 
     await h.flow.handle(textMsg('oi'));
-    await h.flow.handle(textMsg('5'));
+    await h.flow.handle(textMsg('4'));
     await h.flow.handle(textMsg('nenhuma'));
     assert.equal((await h.repo.getUserById(id))?.activeCollectionId, null);
     assert.equal(h.transport.lastText(), ptBR.collectionCleared);

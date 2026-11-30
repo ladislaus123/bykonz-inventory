@@ -5,7 +5,7 @@ import { ptBR } from '../../src/messages.pt-BR.js';
 
 describe('pt-BR copy', { concurrency: 1 }, () => {
   test('menu lists every flow and the escape hatch', () => {
-    for (const n of ['1', '2', '3', '4', '5']) assert.match(ptBR.menu, new RegExp(`\\*${n}\\*`));
+    for (const n of ['1', '2', '3', '4']) assert.match(ptBR.menu, new RegExp(`\\*${n}\\*`));
     assert.match(ptBR.menu, /Adicionar um negócio/);
     assert.match(ptBR.menu, /Consultar/);
     assert.match(ptBR.menu, /contato/);
