@@ -1359,9 +1359,12 @@ function parseMenuChoice(text: string): 'add' | 'card' | 'consult' | 'contact' |
   const t = text.trim().toLowerCase();
   // Check "contato" before "consultar" so "con…" variants don't collide.
   if (/^(3|contato|adicionar contato)\b/.test(t)) return 'contact';
-  // Check "cartão" before "adicionar" so "adicionar cartão" isn't read as plain add.
-  if (/^(4|cart[ãa]o|adicionar cart[ãa]o)\b/.test(t)) return 'card';
-  if (/^(5|cole[çc][ãa]o|cole[çc][õo]es|agrupar)\b/.test(t)) return 'collection';
+  // "Adicionar cartão" is folded into option 1 (Adicionar negócio), so it no
+  // longer has a menu digit — but the keyword still routes to the dedicated
+  // card-capture flow. Checked before "adicionar" so it isn't read as plain add.
+  if (/^(cart[ãa]o|adicionar cart[ãa]o)\b/.test(t)) return 'card';
+  // Collection is now menu option 4; keep 5 for anyone echoing the old numbering.
+  if (/^(4|5|cole[çc][ãa]o|cole[çc][õo]es|agrupar)\b/.test(t)) return 'collection';
   if (/^(1|adicionar|add|cadastrar)\b/.test(t)) return 'add';
   if (/^(2|consultar|buscar|procurar|pesquisar)\b/.test(t)) return 'consult';
   return null;
